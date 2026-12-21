@@ -1,0 +1,15 @@
+PLI Labs - Volta 8X AmPLIfy
+Copyright 2026 Proprietary Legal Intelligence LLC
+
+Original PLI Labs code and documentation are licensed under Apache-2.0 (LICENSE; also LICENSES/Apache-2.0.txt).
+
+Third-party material in this tree:
+- kit/*/files/: engine files of 1CatAI/1Cat-vLLM and vllm-project/vllm (Apache-2.0) with this build's changes, and new
+  files of ours. They keep their headers.
+- kit/*/csrc/exl3_*.cu: derived from exl3_moe_sm70.cu by Rivet Philbot (philbert440/deepseek-v4.1-v100, commit 62af69d4,
+  Apache-2.0), with the mul1 codebook arithmetic of turboderp-org/exllamav3 (MIT; LICENSES/MIT-exllamav3.txt) and the
+  shared-panel design of dnv2003/v100-skinny (MIT; LICENSES/MIT-v100-skinny.txt). Each file says what was changed.
+- kit/*/csrc/shared4k.cu: uses NVIDIA CUTLASS (BSD-3-Clause; LICENSES/BSD-3-Clause-CUTLASS.txt). No CUTLASS source is copied.
+
+No model weights, packed experts, compiled libraries, routing counts, prompts or generated text are distributed here.
+See CREDITS.md.

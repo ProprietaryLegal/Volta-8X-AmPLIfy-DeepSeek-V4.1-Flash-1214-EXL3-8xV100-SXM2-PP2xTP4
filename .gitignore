@@ -1,0 +1,20 @@
+__pycache__/
+*.pyc
+build/
+*.pt
+*.npz
+*.npy
+*.jsonl
+*.bin
+*.gguf
+*.safetensors
+logs/
+private/
+packs/
+models/
+# the kits' model-package files are part of the published engine change, not model weights
+!kit/*/files/models/
+state/
+cache/
+*.so
+.claude-context/
