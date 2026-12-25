@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import signal
 import sys
 import time
 from concurrent.futures import BrokenExecutor, ProcessPoolExecutor, as_completed
@@ -107,6 +108,7 @@ def done(pack: ModuleType, out: Path, layer: int, rank: int) -> bool:
 
 
 def main() -> None:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)  # Ctrl-C ends it at once; else Python works through the whole list first. A half file is made again
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("checkpoint", type=Path)
     p.add_argument("out", type=Path)
@@ -121,6 +123,8 @@ def main() -> None:
     if got != want:
         sys.exit(f"experts.py: the placement has the sha256 {got}, not the {want} of config/converted.sha256")
     a.out.mkdir(parents=True, exist_ok=True)
+    for left in a.out.glob(".tmp??????"):  # safetensors writes into such a file first and leaves it when it is stopped
+        left.unlink()
     (a.out / pack.PLAN).write_bytes((a.checkpoint / pack.PLAN).read_bytes())
     layers = [int(x) for x in a.layers.split(",")] if a.layers else list(range(LAYERS))
     todo = [n for n in layers if not all(done(pack, a.out, n, r) for r in range(RANKS))]

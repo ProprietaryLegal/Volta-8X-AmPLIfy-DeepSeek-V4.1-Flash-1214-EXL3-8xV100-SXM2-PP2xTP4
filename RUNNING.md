@@ -116,7 +116,7 @@ kernel log, an ECC error or 80 C.
   To start over, delete `build/venv` for the Python packages, `build/engine` and `build/wheel` for the engine, `build/kernels` for the kernel libraries, and run `scripts/build.sh`.
 - "Hi" or "Hello" without a system prompt often gets a broken answer: that is the model, not your installation ([README, Limits](README.md#limits)).
   Test with a real question, or run `scripts/smoke.sh`.
-- A kernel library is missing or was built for another torch: delete `build/venv/.kernels` and run `scripts/build.sh` again.
+- A kernel library is missing or was built for another torch: delete `build/kernels` and run `scripts/build.sh` again.
 
 The kit of the first release has [its own page](kit/EXL3-8CARD-over-PP3KIT23/README.md), with the programs that check the EXL3 kernels
 on one card.

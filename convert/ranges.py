@@ -6,6 +6,7 @@ so only the rest is fetched, by byte range from Hugging Face, and checked agains
 never touches the holes. A file with NAME.ok beside it was checked and is not fetched again. Needs nothing but Python.
 """
 import hashlib
+import signal
 import sys
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +43,7 @@ def fetch(root: Path, name: str, size: int, parts: list[tuple[int, int, str]]) -
 
 
 def main() -> None:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)  # Ctrl-C ends it at once; else Python works through the whole list first. A half file is made again
     root, files = Path(sys.argv[1]), {}
     for line in LIST.read_text().splitlines():
         if not line.startswith("#"):

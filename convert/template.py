@@ -5,6 +5,7 @@ Fetched by byte range from Hugging Face and checked against their sha256. A read
 zeros, and the conversion never reads them.
 """
 import hashlib
+import http.client
 import sys
 import urllib.request
 from pathlib import Path
@@ -40,5 +41,5 @@ def main() -> None:
 
 try:
     main()
-except OSError as error:  # a full drive, a missing file, no network
+except (OSError, http.client.HTTPException) as error:  # a full drive, a missing file, no network
     sys.exit(f"template.py: {error}; start scripts/convert.sh again")

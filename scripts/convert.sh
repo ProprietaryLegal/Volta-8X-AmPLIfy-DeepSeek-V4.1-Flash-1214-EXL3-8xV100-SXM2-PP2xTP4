@@ -2,11 +2,12 @@
 # convert.sh: turn the downloaded weights into the files the server reads, 317 GB in MODEL_DIR. No card is used, no bit of the experts is changed.
 # A finished part is not made again. Afterwards CHECKPOINT_DIR can be deleted.
 source "$(dirname "$0")/common.sh"
-need_commands git gcc-14 g++-14 nproc
+need_commands git gcc-14 g++-14 nproc flock
 [ -x "$PY" ] || die "the Python environment is not there yet; run scripts/build.sh first"
 if ! [ -f "$MODEL_DIR/complete" ]; then
   while read -r _ _ _ name _; do [ -e "$CHECKPOINT_DIR/$name.ok" ] || die "$name is missing or was not checked in $CHECKPOINT_DIR; run scripts/weights.sh first"; done < <(grep -v '^#' "$ROOT/config/weights.txt"; awk '!/^#/ {print "-", "-", "-", $1}' "$ROOT/config/weight-ranges.txt" | uniq)
   mkdir -p "$MODEL_DIR/base" "$BUILD_DIR/logs"
+  exec 9> "$MODEL_DIR/.lock"; flock -n 9 || die "another conversion is at work in $MODEL_DIR"
   have=$(holds "$MODEL_DIR")
   need_space "$MODEL_DIR" $((have < 320 ? 320 - have : 0)) "the converted model"
   cores=$(nproc)  # before the next line: with OMP_NUM_THREADS=1 nproc answers 1
