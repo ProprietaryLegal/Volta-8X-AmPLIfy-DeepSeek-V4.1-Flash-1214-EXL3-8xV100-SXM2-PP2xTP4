@@ -22,7 +22,7 @@ from pathlib import Path
 from types import ModuleType
 
 import numpy as np
-from checkpoint import Checkpoint, pinned
+from checkpoint import Checkpoint, pinned, sha256
 from safetensors import SafetensorError
 
 LAYERS, EXPERTS, RANKS, TOP, ROWS = 40, 384, 4, 6, 4096
@@ -82,8 +82,21 @@ def one_layer(checkpoint: Path, out: Path, pack_path: Path, layer: int, ranks: t
             path.with_suffix(".sha256").unlink(missing_ok=True)
             pack.write_bank(out, layer, rank, pack.assemble(reader, layer, plan[layer], ids))
             if not done(pack, out, layer, rank):
+                turn_header(path)
+            if not done(pack, out, layer, rank):
                 raise ValueError(f"{path.name} differs from config/experts.sha256")
     return layer, time.monotonic() - started
+
+
+def turn_header(path: Path) -> None:
+    """safetensors writes the two entries of a file's __metadata__ in a random order; config/experts.sha256 knows one. Put them the other way round."""
+    with path.open("r+b") as f:
+        head = f.read(int.from_bytes(f.read(8), "little"))
+        entries = json.loads(head)["__metadata__"]
+        one, other = (json.dumps(dict(e), separators=(",", ":")).encode() for e in (entries.items(), reversed(entries.items())))
+        f.seek(8)
+        f.write(head.replace(one, other, 1))
+    path.with_suffix(".sha256").write_text(sha256(path) + "\n")
 
 
 def done(pack: ModuleType, out: Path, layer: int, rank: int) -> bool:

@@ -9,12 +9,13 @@ logs=$BUILD_DIR/logs; mkdir -p "$logs"
 # Each finished part keeps the sha256 of the source it was made from.
 digest() { (cd "$ROOT" && find "$@" -type f ! -name '*.pyc' ! -name '*.md' ! -path '*/.pytest_cache/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-64); }
 made() { [ "$(cat "$1" 2> /dev/null)" = "$2" ]; }
+no_server() { if pid=$(server); then die "there is something to build, and the server (process $pid) runs from what would be replaced; end it first: scripts/stop.sh"; fi; }
 packages=$(digest config/requirements.txt) engine=$(digest config/requirements.txt engine/src) kernels=$(digest config/requirements.txt engine/src kernels)
-if ! made "$VENV/.packages" "$packages" || ! made "$VENV/.engine" "$engine" || ! made "$BUILD_DIR/kernels/source" "$kernels"; then
+if ! made "$VENV/.packages" "$packages" || ! made "$BUILD_DIR/wheel/source" "$engine" || ! made "$VENV/.engine" "$engine" || ! made "$BUILD_DIR/kernels/source" "$kernels"; then
   free=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
   [ "$free" -ge $((JOBS * 4 + 4)) ] || die "$JOBS compilers at once need $((JOBS * 4 + 4)) GiB of free memory, there are $free; lower JOBS in config/settings.env"
   have=$(holds "$BUILD_DIR"); need_space "$BUILD_DIR" $((have < 30 ? 30 - have : 0)) "the rest of the build"
-  if pid=$(server); then die "sources or packages have changed, and the server (process $pid) runs from what would be replaced; end it first: scripts/stop.sh"; fi
+  no_server
 fi
 
 if ! made "$VENV/.packages" "$packages"; then
@@ -46,6 +47,7 @@ if ! made "$BUILD_DIR/wheel/source" "$engine"; then
   echo "$engine" > "$BUILD_DIR/wheel.part/source"; mv "$BUILD_DIR/wheel.part" "$BUILD_DIR/wheel"; rm -f "$VENV/.engine"
 fi
 if ! made "$VENV/.engine" "$engine"; then
+  no_server  # one may have been started while the engine compiled
   "$PY" -m pip install --disable-pip-version-check --no-deps --force-reinstall "$BUILD_DIR"/wheel/*.whl > "$logs/install.log" 2>&1 || die "the engine could not be installed, see $logs/install.log"
   rm -rf "$BUILD_DIR/kernels"; echo "$engine" > "$VENV/.engine"
 fi
