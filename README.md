@@ -94,7 +94,7 @@ The 32 keys of the production switch set, [engine/configs/rec.env](engine/config
 prefix hit (`HOT_REFILL`, our port of 1Cat issue [#1341](https://github.com/1CatAI/1Cat-vLLM/issues/1341)) is on by the
 engine's default.
 
-## Seventh release (2026-11-11, commits `507dffb` and `00fc962`): what changed
+## Seventh release (2026-11-11, commits `86182c9` and `ea8e85a`): what changed
 
 Four items were tested on the production host overnight, each against a rule written before its data, and three were
 adopted together at 01:28Z (the fourth, the router with 8 warps, was neutral). The clock ceiling in these windows was
@@ -137,12 +137,12 @@ patches are the same changes cut against the published tree: they apply and comp
 `serving.py` is byte-identical to the deployed file, but they were not run on the published tree. The Results tables
 are the checkpoint's and were not re-measured.
 
-The same day (commit `00fc962`), `tools/check_data_boundary.sh` was fixed. Under `pipefail`, grep's early exit killed
+The same day (commit `ea8e85a`), `tools/check_data_boundary.sh` was fixed. Under `pipefail`, grep's early exit killed
 the sender with SIGPIPE and the script read that as "no match", so it could miss a credential-shaped string in a file
 larger than about 64 KB. MEASURED with a fake token in a 240 KB file: missed 10 of 10 before, refused 10 of 10 after. The
 tree published before the fix was rescanned: no credential pattern in its 176 files.
 
-## Sixth release (2026-11-10, commit `c0813c2`): what changed
+## Sixth release (2026-11-10, commit `670b53d`): what changed
 
 An install fix, reported by [@phacoguy](https://github.com/phacoguy) in issue #1, and no engine or measurement change.
 
@@ -158,7 +158,7 @@ An install fix, reported by [@phacoguy](https://github.com/phacoguy) in issue #1
 - **Harness default profile.** The harness scripts defaulted to `serve-v41pkg-pp2.yaml`, our host's name for the profile
   published as `engine/configs/serve-pp2.yaml`; they now default to `serve-pp2.yaml`.
 
-## Fifth release (2026-11-05, commits `2e6f3fb`, `8781968` and `8e9f281`): the checkpoint
+## Fifth release (2026-11-05, commits `c639a02`, `86c47c9` and `2ba0c32`): the checkpoint
 
 The 2026-11-04 production set plus three adoptions: the all-reduce push path (D44R5), lever G (`NCCL_P2P_LEVEL=NVL`)
 and the SM70 prefill expert GEMM (D51). 30 keys, one request at a time. This build is the checkpoint: later work is built
@@ -191,10 +191,10 @@ frozen per codec and role. Decode never enters it. Its FP64 matrix was within bo
 went through the near-tie gate.
 
 The release also brought the benchmark by kind of text, the context sweep of 135 requests from 1K to 256K tokens and the
-quality results (Results, below). Commit `8e9f281` corrected the front page: it had said that all 248.8 GB of weights
+quality results (Results, below). Commit `2ba0c32` corrected the front page: it had said that all 248.8 GB of weights
 lived in card memory, and the Engram tables are in host RAM.
 
-## Fourth release (2026-11-04, afternoon, commit `a4c7c19`): what changed
+## Fourth release (2026-11-04, afternoon, commit `b9d678a`): what changed
 
 Model Runner V2, the fused prefill index scorer and drafter projection sharding, all in production by 16:38Z; `rec.env`
 went to 23 keys. Test D54A ran, in one window, the 22-key set on the V1 runner (OFF arms) against the same set with
@@ -229,7 +229,7 @@ all-gathered, bitwise the replicated result. The queue's automatic rule called i
 was adopted by hand (D53A2) because it is bitwise, every pair was faster (one-sided sign test p = 0.5^8, about 0.004) and
 the isolated drafter step agreed. The day's failed tests are under What did not work.
 
-## Third release (2026-11-04, commits `971b8a8` and `444800a`): what changed
+## Third release (2026-11-04, commits `6aa98cc` and `ae6b9c1`): what changed
 
 The tiled decode index scorer (`VLLM_V41_INDEX_TILED=1`, test D48, patch 0052, library `v41idx.so`; `v41k.so` untouched),
 and every comparison with builds on other hardware taken off the pages. The old scoring kernel launched a block for each
@@ -246,7 +246,7 @@ T=0, 512 tokens), copied from [docs/levers.md](docs/levers.md#long-context-adopt
 
 It was adopted on the depth win; the short-context headline stayed at 119.0 / 120.8 tok/s.
 
-## Second release (2026-11-03, evening, commit `6f767a9`): what changed
+## Second release (2026-11-03, evening, commit `dd21706`): what changed
 
 The first MEASURED production baseline, after one PCIe switch card was moved, and two long-context adoptions: the prefill
 skip (D35) and the larger hot ring (D31, adoption boot D38). Every cell is copied from
@@ -269,10 +269,10 @@ skip**'s design reference is the replay rows of philbert440's
 during a 150K prompt, then a resend) returned the same text as a whole run. Decode is untouched.
 
 The same day: harness v2 (greedy references re-recorded on the deterministic stack, a decode-only round metric, a
-measured A/A spread under 0.1 ms a round). Commit `f13fc27` corrected the credits of the plan fusion, router floor and
+measured A/A spread under 0.1 ms a round). Commit `42d7d45` corrected the credits of the plan fusion, router floor and
 coupled-draft levers. The day's failed tests are under What did not work.
 
-## First release (2026-11-03, commits `973760d` and `3fd86c2`): what it held
+## First release (2026-11-03, commits `ec3b1d3` and `e2ae9e2`): what it held
 
 The two-board port of 1Cat-vLLM #1277 and eleven adopted levers with the expert-kernel instruction diet; the 49-patch
 series and the four-card fork; the diet patch; seven patches in testing; the serving configs; the A/B harness; the day's
