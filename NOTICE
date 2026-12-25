@@ -1,17 +1,24 @@
-PLI Labs — Volta sPLIt: DeepSeek-V4.1-Flash-1017 on 8x V100-SXM2 (PP2 x TP4)
+PLI Labs - Volta 8X AmPLIfy
 Copyright 2026 Proprietary Legal Intelligence LLC
 
 Original PLI Labs code and documentation are licensed under Apache-2.0 (LICENSE; also LICENSES/Apache-2.0.txt).
 
 Third-party material in this tree:
-- 1CatAI/1Cat-vLLM and vllm-project/vllm (Apache-2.0): every patch under forks/ and engine/ is a diff against 1Cat-vLLM
-  (#1277, merge 899e9ed33). Their context lines are that project's code. Patches 0002-0027 of the series are 1Cat main
-  (6db9c81) and open 1Cat pull requests by their authors, carried unchanged so the tree rebuilds exactly.
-- Ports of other people's designs, re-implemented by us: coupled sampled drafts (Elevatormusic/TensorFold #25), keep-batch
-  (1Cat #1263), the hot-ring refill (1Cat issue #1341), expert top-p pruning (0rand / TensorFold), and the prefill
-  skip in testing (philbert440/deepseek-v4.1-v100, Apache-2.0).
-- previous-build/ is our earlier build's repository content; see previous-build/NOTICE for its third-party material.
+- engine/src/: a modified copy of 1CatAI/1Cat-vLLM, itself a fork of vllm-project/vllm (both Apache-2.0), with the work of others under
+  their own licences. engine/NOTICE names each part, engine/LICENSES/ holds the licence texts and the list of changed and added files.
+- kernels/exl3/: the five sources described below for kit/*/csrc/, unchanged.
+- kernels/, the rest: v41tiles/ adapts the engine's grouped SM70 MoE code, derived from dnv2003/v100-skinny (MIT; the notice is in the
+  folder as LICENSE.v100-skinny). sparse_prefill/ is from philbert440/deepseek-v4.1-v100 (Apache-2.0) with changes. v41k/v41k.cu
+  and v41idx/v41idx_ref.cuh are from 1CatAI/1Cat-vLLM #1277 (Apache-2.0), the first with changes. The others are ours or follow the engine's Apache-2.0 code, as their headers say.
+- Fetched by the scripts, not contained here, each under its own terms: NVIDIA's CUDA toolkit components (NVIDIA's licence for them), the
+  Python packages of config/requirements.txt, llama.cpp (MIT), CUTLASS (BSD-3-Clause), Triton (MIT), FlashAttention-V100 (BSD-3-Clause)
+  and the model files (MIT).
+- kit/*/files/: engine files of 1CatAI/1Cat-vLLM and vllm-project/vllm (Apache-2.0) with this build's changes, and new
+  files of ours. They keep their headers.
+- kit/*/csrc/exl3_*.cu: derived from exl3_moe_sm70.cu by Rivet Philbot (philbert440/deepseek-v4.1-v100, commit 62af69d4,
+  Apache-2.0), with the mul1 codebook arithmetic of turboderp-org/exllamav3 (MIT; LICENSES/MIT-exllamav3.txt) and the
+  shared-panel design of dnv2003/v100-skinny (MIT; LICENSES/MIT-v100-skinny.txt). Each file says what was changed.
+- kit/*/csrc/shared4k.cu: uses NVIDIA CUTLASS (BSD-3-Clause; LICENSES/BSD-3-Clause-CUTLASS.txt). No CUTLASS source is copied.
 
-No model weights, wheels, compiled libraries or prompt corpora are distributed here. DeepSeek supplies the model, the
-DSpark drafter and the Engram design (MIT); ISTA-DASLab the GSQ-RCO GGUF quantization. See CREDITS.md for every project
-this work builds on.
+No model weights, packed experts, compiled libraries, routing counts, prompts or generated text are distributed here.
+See CREDITS.md.

@@ -1,0 +1,5 @@
+# The converted files. dense.gguf and engram.bin are the ones this build was measured with. index.json says which card holds which
+# expert, as convert/experts.py finds it from the public weights; ours came from a count of our own, which we do not publish.
+ed5346ee0d75d8f7b9cfadc0f84eb16de765e5f90761fe7b39cab32616e1455f  dense.gguf
+0ca7261c5f544eb63a3e0f86abec5956a17e729bdee5a016d8e89b9713883488  engram.bin
+db2e19498e3fe2d69b8d05e702b6223040392e2f5d205b0c008bbb08ecef5bad  index.json

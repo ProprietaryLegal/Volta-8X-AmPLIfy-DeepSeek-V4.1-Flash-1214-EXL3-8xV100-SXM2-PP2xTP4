@@ -1,0 +1,11 @@
+# The parts of a published GGUF set that the conversion reads: file, its full size, offset, bytes, sha256. 6 MB of 138 GB.
+# From ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF at ad1e899190574bee6c66d0112afc00a945737869: its four headers (metadata, tensor
+# names, shapes and types) and four integer tables of the Engram hash, which depend on the tokenizer and not on the weights. No weight of it is used.
+DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00004.gguf 39075714624 0 5254912 254ffb6539f7e0db2d27b288c1b6918f0025819f3b2154d7ba46d56f3a4860d0
+DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00004.gguf 39075714624 5254912 517120 c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481
+DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00004.gguf 39075714624 5772032 384 ed542f58c4b3593c4120e899620231785b695dfc61bcc3d04b61b113abd9cf9e
+DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00004.gguf 39075714624 5772416 384 edf229962df441c86f9c20cbc126579dd548421e231250b146ee6f5bea0b2f8b
+DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00004.gguf 39075714624 5772800 64 7345f44ec93e965df6581af59c78a5dd6efba7be2e855486450a6594d7ebd7c6
+DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00004.gguf 39388449504 0 2784 deffd09184bf1f7dbab95d63da485fc3c29416b5afd008e241d6b8fda379bc61
+DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00003-of-00004.gguf 39246891616 0 2656 689a1ee72d725ed9786c66a4666f1dc5f0aac18c988a22729eca30e309c82fa1
+DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00004-of-00004.gguf 20527837312 0 55424 ef8fa95238e80650840e71553ed84df6c37e7aba580ebf4efa8778c0bd4a6636

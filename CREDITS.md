@@ -1,54 +1,19 @@
 # Credits
 
-Volta sPLIt is our build: the PP2 x TP4 port, the lever stack, the kernels, the harness and the measurements are PLI
-Labs' work ([our upstream contributions](docs/upstream-contributions.md)). It stands on the projects below. Each is
-credited where its code or ideas are used. If you build on this repository, please credit them too. If we have missed
-or misdescribed anyone's contribution, please open an issue and we will correct it. Authors were checked on GitHub on
-2026-11-03.
+If we have missed or misdescribed anyone's work, open an issue and we will correct it.
 
-## Model and weights
+| Source | Licence | What this build takes from it |
+|---|---|---|
+| [DeepSeek](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | MIT | The model, the DSpark drafter and the Engram design |
+| [Avifenesh](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw) and [drinkme](https://github.com/avifenesh/drinkme/tree/81b99921c5c4a6fc129dd4104ff96f83fa7b2c50/recipes/deepseek-1214-spark) | MIT (weights), Apache-2.0 (recipe) | The EXL3 routed experts and their layout. The packer reads that format |
+| [Rivet Philbot, philbert440/deepseek-v4.1-v100](https://github.com/philbert440/deepseek-v4.1-v100/blob/62af69d4247c154f0e2e970c861717e04a28bbd6/csrc/sm70_turbomind/ops/exl3_moe_sm70.cu) | Apache-2.0 | The Volta EXL3 implementation that all four EXL3 kernels here derive from, and the fused prefill attention kernel (`kernels/sparse_prefill`) |
+| [LibertAIDAI](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-NVFP4) @ `cfb4d6fa` | MIT | The checkpoint the dense weights, the Engram tables and the drafter are converted from |
+| [ggml, in llama.cpp](https://github.com/ggml-org/llama.cpp) @ `1acee6bf` | MIT | The quantizer that makes the dense GGUF (Q5_K); fetched and built by `scripts/convert.sh` |
+| [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) @ `ad1e8991` | MIT | The tensor names, shapes and types and four integer Engram tables that the dense GGUF takes over. No weight of it is used |
+| [turboderp, exllamav3](https://github.com/turboderp-org/exllamav3/tree/01194eba7a506a160ec9e05c8e172f2361a0b519) | MIT | The EXL3 format and its codebook. Its reference decoder is the independent check in our tests |
+| [1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM) and [vLLM](https://github.com/vllm-project/vllm) | Apache-2.0 | The engine. [#1277](https://github.com/1CatAI/1Cat-vLLM/pull/1277) is its DeepSeek-V4.1 base and holds the original of `kernels/v41k/v41k.cu`; [#1335](https://github.com/1CatAI/1CatRT/issues/1335) and [#1792](https://github.com/1CatAI/1Cat-vLLM/pull/1792) describe reusing decoded weights across rows and cooperating thread groups |
+| [NVIDIA CUTLASS](https://github.com/NVIDIA/cutlass) | BSD-3-Clause | The multiply in `shared4k.cu` |
+| [Dennis Vertzyas, v100-skinny](https://github.com/dnv2003/v100-skinny) | MIT | The shape of Volta kernels that share one input panel, by way of kit 23 |
 
-- **DeepSeek** ([deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017),
-  MIT): the model, the DSpark speculative drafter (served as released, FP8), the config and tokenizer, and the Engram
-  design. Revision `1bae0e10`.
-- **ISTA-DASLab** ([DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF),
-  MIT): the GSQ-RCO quantization we serve, IQ2_XXS experts and IQ4_NL Engram, revision `ad1e8991`. The quality figures
-  quoted on this page are theirs.
-- **ggml** ([ggml-org/ggml](https://github.com/ggml-org/ggml), MIT): the GGUF container and the IQ quantization formats.
-
-## Engine
-
-- **1CatAI** ([1CatAI/1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM), Apache-2.0): the SM70 vLLM fork.
-  - **yangzhuxinyzx**: [#1277](https://github.com/1CatAI/1Cat-vLLM/pull/1277), the DeepSeek-V4.1-Flash package for 4x
-    V100 (512K packed KV, the `v41k` kernels, DSpark), which this build ports to two boards and extends; also
-    [#183](https://github.com/1CatAI/1Cat-vLLM/pull/183) (probabilistic DSpark drafting, the reference for a test in our
-    queue), [#344](https://github.com/1CatAI/1Cat-vLLM/pull/344) and [#1338](https://github.com/1CatAI/1Cat-vLLM/pull/1338).
-  - **Peuqui**: [#1263](https://github.com/1CatAI/1Cat-vLLM/pull/1263) (do not resend a request's token history every
-    decode step), which our keep-batch lever ports to the V1 runner under PP2; series patches #1344, #1345, #1294, #1293,
-    #1273, #1282; and [#1221](https://github.com/1CatAI/1Cat-vLLM/pull/1221) (DSpark for the new model runner).
-  - **squibloads**: issue [#1341](https://github.com/1CatAI/1Cat-vLLM/issues/1341) (stale hot-ring rows after a prefix
-    hit) and its test design, which our hot-refill port and our prefix-cache tests follow; series patches #1328, #1325.
-  - **Leonccaa** (#1304-#1309, #1314-#1318), **andrewleech** (#1319, #1320, #1321), **SabaTech-dev** (#1322),
-    **elight** (#1300): open pull requests carried in our patch series (0003-0027) so the tree rebuilds exactly.
-  - 1Cat main at `6db9c81` (series patch 0002).
-- **vLLM** ([vllm-project/vllm](https://github.com/vllm-project/vllm), Apache-2.0): the serving engine underneath.
-
-## Ideas we ported
-
-- **TensorFold** ([Elevatormusic/TensorFold](https://github.com/Elevatormusic/TensorFold), Apache-2.0):
-  [#25](https://github.com/Elevatormusic/TensorFold/pull/25), coupled sampled DSpark drafts (merged), adopted here
-  through our port (the idea also appears in [0rand/deepseek-v41-tensorfold-spark](https://github.com/0rand/deepseek-v41-tensorfold-spark)); and the expert top-p pruning (0rand) we tested and did not adopt.
-- **Phil Tompkins** ([philbert440/deepseek-v4.1-v100](https://github.com/philbert440/deepseek-v4.1-v100), Apache-2.0):
-  the replay-rows design behind our prefill skip (adopted 2026-11-03); and the engine and EXL3 pack
-  ([philbert440/DeepSeek-V4.1-Flash-1017-EXL3-franken-v100](https://huggingface.co/philbert440/DeepSeek-V4.1-Flash-1017-EXL3-franken-v100))
-  our previous build ran on ([previous-build/](previous-build/)). Its 1Cat pull request
-  [#1243](https://github.com/1CatAI/1Cat-vLLM/pull/1243) (rivetphilbot) stacks on our #1031.
-- **Peuqui** ([#1280](https://github.com/1CatAI/1Cat-vLLM/pull/1280), the SM75 fused scorer for DeepSeek-V4) and **Phil Tompkins** (the fused SM70 indexer in philbert440/deepseek-v4.1-v100): the fused-scorer idea behind our fused prefill index scorer (adopted 2026-11-04), together with series patch #1282; our kernel is new code for V4.1's path.
-- **Dennis Vertzyas** ([dnv2003/v100-skinny](https://github.com/dnv2003/v100-skinny)): Volta kernel and bandwidth
-  findings (the ~879 GB/s read ceiling). Cited and linked; no code copied.
-- **Our Sparks research lane**: the code of the plan fusion, router floor and coupled-draft sharding levers (research
-  code), and the long-context benchmark tools ([dsv41-longctx-bench-tools](https://github.com/ProprietaryLegal/dsv41-longctx-bench-tools)).
-- **sudoingX** ([sudoingX/dgx-spark-deepseek-v41](https://github.com/sudoingX/dgx-spark-deepseek-v41)): the
-  `scripts/quantize/p4_kld.py` fidelity method and its 199-conversation general panel, which our KL divergence
-  measure against the original model follows ([docs/quality.md](docs/quality.md#kl-divergence-against-the-original-model-served-path)).
-- **NVIDIA**: compute-sanitizer (memcheck, racecheck, synccheck), run on every kernel change before its A/B.
+The licences are in [LICENSES](LICENSES/) and [engine/LICENSES](engine/LICENSES/); [engine/NOTICE](engine/NOTICE) names every source inside the engine. PLI Labs' own work here: the packer and loader for whole experts on eight cards,
+the decode, prompt and shared-expert kernels as modified, the two-stage support for the 1214 settings, and the measurements.

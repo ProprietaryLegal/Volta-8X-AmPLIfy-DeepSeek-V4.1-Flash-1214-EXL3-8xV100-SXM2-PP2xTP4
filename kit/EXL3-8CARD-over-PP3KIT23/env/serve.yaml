@@ -1,0 +1,67 @@
+model: <models>/gguf/DeepSeek-V4.1-Flash-1214-dense-Q5_K.gguf
+hf-config-path: <models>/base
+tokenizer: <models>/base
+tokenizer-mode: deepseek_v41
+served-model-name: deepseek-v4.1-flash
+host: 127.0.0.1
+port: 18043
+dtype: half
+quantization: gguf
+load-format: gguf
+tensor-parallel-size: 4
+pipeline-parallel-size: 2
+max-model-len: 524288
+max-num-seqs: 4
+max-num-batched-tokens: 4096
+kv-cache-memory-bytes: 268435456
+gpu-memory-utilization: 0.96
+no-enforce-eager: true
+compilation-config:
+  mode: 0
+  cudagraph_mode: FULL
+  cudagraph_capture_sizes:
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  max_cudagraph_capture_size: 6
+no-async-scheduling: true
+enable-prefix-caching: true
+enable-prompt-tokens-details: true
+enable-chunked-prefill: true
+no-disable-custom-all-reduce: true
+enable-auto-tool-choice: true
+tool-call-parser: deepseek_v41
+reasoning-parser: deepseek_v4
+default-chat-template-kwargs: '{"thinking": true}'
+model-loader-extra-config:
+  engram_path: <models>/engram/DeepSeek-V4.1-Flash-1214-Engram-MXFP4-144.json
+  exl3_8r_packs: <banks>
+  exl3_8r_library: <engine>/exl3-sm70.so
+speculative-config:
+  method: dspark
+  model: <models>/dspark-v41
+  quantization: fp8
+  num_speculative_tokens: 5
+  draft_load_config:
+    load_format: safetensors
+  enforce_eager: false
+kernel-config:
+  sm70_ring:
+    enabled: false
+  sm70_gguf:
+    expert_storage: original
+    expert_arena: true
+    expert_cache_host_storage: shared_original
+    expert_cache_offload_fraction: 0
+    expert_cache_spare_slots: 0
+    expert_cache_fraction: 0
+    expert_cache_host_slack: 0
+    expert_load_prefetch_banks: 1
+    expert_cache_prefill_tokens: 4096
+    dense_storage: original
+    embedding_storage: original
+    prefill_min_m: 1
+    dequant_workspace_bytes: 33554432

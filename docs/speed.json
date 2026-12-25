@@ -1,0 +1,319 @@
+{
+ "model": "DeepSeek-V4.1-Flash-1214, routed experts EXL3 2.8 bpw",
+ "date": "2026-12-21",
+ "cold_reads": [
+  {
+   "prompt": "61,440",
+   "tokens": 61440,
+   "final": {
+    "runs": 1,
+    "first_token_s": [
+     13.856
+    ],
+    "first_token_mean_s": 13.856,
+    "reading_tok_s": 4434
+   },
+   "plain": {
+    "runs": 1,
+    "first_token_s": [
+     25.429
+    ],
+    "first_token_mean_s": 25.429,
+    "reading_tok_s": 2416
+   }
+  },
+  {
+   "prompt": "94,208",
+   "tokens": 94208,
+   "final": {
+    "runs": 1,
+    "first_token_s": [
+     20.782
+    ],
+    "first_token_mean_s": 20.782,
+    "reading_tok_s": 4533
+   },
+   "plain": {
+    "runs": 1,
+    "first_token_s": [
+     38.831
+    ],
+    "first_token_mean_s": 38.831,
+    "reading_tok_s": 2426
+   }
+  },
+  {
+   "prompt": "about 128K",
+   "final": {
+    "runs": 2,
+    "first_token_s": [
+     28.065,
+     28.114
+    ],
+    "first_token_mean_s": 28.09,
+    "reading_tok_s": 4544
+   },
+   "plain": {
+    "runs": 2,
+    "first_token_s": [
+     52.675,
+     52.322
+    ],
+    "first_token_mean_s": 52.499,
+    "reading_tok_s": 2431
+   }
+  },
+  {
+   "prompt": "131,072",
+   "tokens": 131072,
+   "final": {
+    "runs": 2,
+    "first_token_s": [
+     28.753,
+     28.911
+    ],
+    "first_token_mean_s": 28.832,
+    "reading_tok_s": 4546
+   },
+   "plain": {
+    "runs": 2,
+    "first_token_s": [
+     53.648,
+     53.485
+    ],
+    "first_token_mean_s": 53.567,
+    "reading_tok_s": 2447
+   }
+  },
+  {
+   "prompt": "about 252K",
+   "final": {
+    "runs": 1,
+    "first_token_s": [
+     58.762
+    ],
+    "first_token_mean_s": 58.762,
+    "reading_tok_s": 4287
+   },
+   "plain": {
+    "runs": 1,
+    "first_token_s": [
+     106.418
+    ],
+    "first_token_mean_s": 106.418,
+    "reading_tok_s": 2367
+   }
+  }
+ ],
+ "short_prompt_first_token_s": {
+  "final": 0.52,
+  "plain": 0.73
+ },
+ "follow_up": {
+  "final": {
+   "runs": 2,
+   "first_token_s": [
+    0.651,
+    0.66
+   ],
+   "first_token_mean_s": 0.656,
+   "rows_read": 893
+  },
+  "plain": {
+   "runs": 2,
+   "first_token_s": [
+    0.923,
+    0.882
+   ],
+   "first_token_mean_s": 0.903,
+   "rows_read": 893
+  }
+ },
+ "writing": [
+  {
+   "after": "a 1,024-token prompt",
+   "final": {
+    "runs": 2,
+    "tok_s": [
+     150.0,
+     150.6
+    ],
+    "mean_tok_s": 150.3,
+    "ms_per_round": 23.9
+   },
+   "plain": {
+    "runs": 2,
+    "tok_s": [
+     114.5,
+     114.2
+    ],
+    "mean_tok_s": 114.4,
+    "ms_per_round": 31.4
+   }
+  },
+  {
+   "after": "the follow-up on 131,072",
+   "final": {
+    "runs": 2,
+    "tok_s": [
+     116.0,
+     116.1
+    ],
+    "mean_tok_s": 116.0,
+    "ms_per_round": 24.8
+   },
+   "plain": {
+    "runs": 2,
+    "tok_s": [
+     87.2,
+     87.4
+    ],
+    "mean_tok_s": 87.3,
+    "ms_per_round": 32.9
+   }
+  },
+  {
+   "after": "a prompt of about 128K",
+   "final": {
+    "runs": 2,
+    "tok_s": [
+     139.4,
+     140.7
+    ],
+    "mean_tok_s": 140.1,
+    "ms_per_round": 23.9
+   },
+   "plain": {
+    "runs": 2,
+    "tok_s": [
+     103.5,
+     103.1
+    ],
+    "mean_tok_s": 103.3,
+    "ms_per_round": 32.4
+   }
+  }
+ ],
+ "four_at_once_about_128K": {
+  "final": {
+   "runs": 1,
+   "last_first_token_s": 120.2,
+   "all_done_s": 121.9,
+   "reading_tok_s": 4246
+  },
+  "plain": {
+   "runs": 1,
+   "last_first_token_s": 211.2,
+   "all_done_s": 214.2,
+   "reading_tok_s": 2418
+  }
+ },
+ "four_full_slots": {
+  "prompt_tokens_each": 524280,
+  "output_tokens_each": 8,
+  "all_done_s": 528.4,
+  "reading_tok_s": 3970,
+  "peak_mib": {
+   "stage 0": [
+    31017.375,
+    31007.375,
+    31013.375,
+    31011.375
+   ],
+   "stage 1": [
+    27639.375,
+    27637.375,
+    27631.375,
+    27627.375
+   ]
+  },
+  "card_limit_mib": 32494,
+  "peak_c": 70
+ },
+ "strict_comparison": [
+  {
+   "what": "first token of the follow-up",
+   "unit": "s",
+   "plain": 0.903,
+   "final": 0.656,
+   "gain_pct": 27.35,
+   "pairs_pct": [
+    29.42,
+    25.17
+   ],
+   "band_pct": 4.59,
+   "verdict": "MEASURED",
+   "tokens_matched_per_boot": null
+  },
+  {
+   "what": "writing after 1,024",
+   "unit": "tok/s",
+   "plain": 120.79,
+   "final": 160.374,
+   "gain_pct": 32.77,
+   "pairs_pct": [
+    32.67,
+    32.87
+   ],
+   "band_pct": 1.8,
+   "verdict": "MEASURED",
+   "tokens_matched_per_boot": 379
+  },
+  {
+   "what": "writing after the follow-up",
+   "unit": "tok/s",
+   "plain": 94.187,
+   "final": 126.95,
+   "gain_pct": 34.79,
+   "pairs_pct": [
+    35.7,
+    33.88
+   ],
+   "band_pct": 1.8,
+   "verdict": "MEASURED",
+   "tokens_matched_per_boot": 94
+  },
+  {
+   "what": "writing after about 128K",
+   "unit": "tok/s",
+   "plain": 85.659,
+   "final": 115.916,
+   "gain_pct": 35.32,
+   "pairs_pct": [
+    35.26,
+    35.39
+   ],
+   "band_pct": 1.8,
+   "verdict": "MEASURED",
+   "tokens_matched_per_boot": 65
+  },
+  {
+   "what": "first token, 131,072 cold",
+   "unit": "s",
+   "plain": 53.567,
+   "final": 28.832,
+   "gain_pct": 46.18,
+   "pairs_pct": [
+    46.4,
+    45.95
+   ],
+   "band_pct": 1.8,
+   "verdict": "OBSERVED",
+   "tokens_matched_per_boot": null
+  },
+  {
+   "what": "first token, about 128K cold",
+   "unit": "s",
+   "plain": 52.499,
+   "final": 28.09,
+   "gain_pct": 46.49,
+   "pairs_pct": [
+    46.72,
+    46.27
+   ],
+   "band_pct": 1.8,
+   "verdict": "OBSERVED",
+   "tokens_matched_per_boot": null
+  }
+ ]
+}

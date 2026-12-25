@@ -1,0 +1,68 @@
+Engine source of this build
+===========================
+
+This engine is a modified copy of 1Cat-vLLM (https://github.com/1CatAI/1CatRT, commit 899e9ed33 and pull
+requests published before 2026-12-15), itself a fork of vLLM (https://github.com/vllm-project/vllm).
+Both are licensed under the Apache License, Version 2.0 (LICENSE). Copyright contributors to the vLLM
+project; Copyright (c) 2026 1CatAI. The changed and added files are listed in LICENSES/CHANGED-FILES.txt.
+
+It contains or adapts the work of others. Each part stays under its own licence:
+
+LMDeploy TurboMind (csrc/sm70_turbomind/lmdeploy)
+  Copyright (c) OpenMMLab; Copyright 2023-2024 Shanghai AI Laboratory. Apache-2.0: LICENSES/LICENSE.lmdeploy
+v100-skinny (parts of csrc/sm70_turbomind/ops, csrc/host_reduce.cu)
+  Copyright (c) 2026 v100-skinny contributors. MIT: LICENSES/LICENSE.v100-skinny
+FlashAttention and FlashAttention-V100 (flash-attention-v100, cmake/patches, csrc/attention/sm70_*)
+  Copyright (c) 2022, the respective contributors; Copyright (c) 2025, D.Skryabin.
+  BSD-3-Clause: LICENSES/LICENSE.flash-attention, LICENSES/LICENSE.sm70-grouped-long
+NVIDIA CUTLASS (csrc/cutlass_extensions, csrc/attention/sm70_*, csrc/libtorch_stable/attention/mla,
+  flash-attention-v100/kernel/h3; CUTLASS v4.4.2 is also fetched by the build)
+  Copyright (c) 2017-2026 NVIDIA CORPORATION & AFFILIATES. BSD-3-Clause: LICENSES/LICENSE.cutlass
+FlashInfer (flashinfer-sm70)
+  Copyright 2023-2026 FlashInfer community; Copyright 2025-2026 NVIDIA. Apache-2.0: LICENSES/LICENSE.flashinfer
+Flash-QLA (flash_qla)
+  Copyright (c) 2026 Qwen, Alibaba. MIT: LICENSES/LICENSE.flash-qla
+flash-linear-attention (vllm/model_executor/layers/fla)
+  Copyright (c) 2023-2026 Songlin Yang, Yu Zhang, Zhiyuan Li. MIT: LICENSES/LICENSE.flash-linear-attention
+llama.cpp / ggml (csrc/quantization/gguf_upstream, csrc/gguf_cpu_iq_tables.h, GGUF code books)
+  Copyright (c) 2023-2026 The ggml authors. MIT: LICENSES/LICENSE.llama.cpp
+vllm-gguf-plugin (csrc/libtorch_stable/quantization/gguf_upstream)
+  Apache-2.0: csrc/libtorch_stable/quantization/gguf_upstream/LICENSE.plugin
+Marlin (csrc/quantization/marlin, csrc/moe/marlin_moe_wna16)
+  Copyright (C) Marlin.2024 Elias Frantar. Apache-2.0
+SGLang and SGLang-V100 (csrc/cpu/sgl-kernels, parts of csrc/custom_all_reduce.cuh and csrc/libtorch_stable)
+  Copyright 2023-2025 SGLang Team. Apache-2.0: LICENSES/LICENSE.sglang
+Mamba (csrc/libtorch_stable/mamba)
+  Copyright 2023 Tri Dao, Albert Gu. Apache-2.0: LICENSES/LICENSE.mamba
+HadaCore (csrc/libtorch_stable/quantization/hadamard)
+  Copyright 2024 Meta. BSD-3-Clause: LICENSES/LICENSE.hadacore-applied-ai
+Marvin (csrc/cpu/float_convert.hpp)
+  Copyright (c) 2015 Princeton Vision Group. MIT: LICENSES/LICENSE.marvin
+nvidia-ml-py (vllm/third_party/pynvml.py)
+  Copyright (c) 2011-2023, NVIDIA Corporation. BSD-3-Clause, text in the file
+DeepSeek message encoding (vllm/third_party/deepseek_v41)
+  Copyright DeepSeek. MIT: LICENSES/LICENSE.deepseek-encoding
+TensorFold (the expert top-p rule in vllm/models/deepseek_v41/expert_topp.py is a port of its `prune_row`,
+  as carried by https://github.com/0rand/deepseek-v41-tensorfold-spark; vllm/v1/spec_decode/coupled_draw.py is a
+  port of its coupled drafts, https://github.com/Elevatormusic/TensorFold pull request 25)
+  Copyright 2026 TensorFold contributors; Copyright 2026 Jay Leaton.
+  Apache-2.0 and MIT: LICENSES/LICENSE.tensorfold, LICENSES/LICENSE.tensorfold-MIT, LICENSES/NOTICE.tensorfold,
+  LICENSES/NOTICE.tensorfold-spark
+deepseek-v4.1-v100 (https://github.com/philbert440/deepseek-v4.1-v100): the prefill attention kernel that
+  vllm/models/deepseek_v41/prefill_fused_attn.py loads, changed (kernels/sparse_prefill). Apache-2.0
+
+exllamav3 (https://github.com/turboderp-org/exllamav3): vllm/model_executor/layers/fused_moe/experts/exl3_8r reads its EXL3 format and
+  repeats the arithmetic of its `mul1` codebook in pack.py. Copyright (c) 2025 Turboderp. MIT: LICENSES/LICENSE.exllamav3
+Swagger UI (vllm/entrypoints/serve/instrumentator/static), as vLLM carries it
+  Copyright SmartBear Software Inc. Apache-2.0
+
+Fetched by the build, not contained here: Triton v3.5.1 (`triton_kernels`; MIT: LICENSES/LICENSE.triton),
+CUTLASS v4.4.2, and FlashAttention-V100 commit c2eda5e6115b98c3ba4bfd181570668742eece22. A binary built from
+this source contains parts of them, so their licence texts must travel with it.
+
+Ideas used without copying code: the lifetime of the prefill scratch buffer (lxe/dsx, MIT: LICENSES/LICENSE.dsx);
+the product rule of the draft cut in vllm/v1/worker/gpu/spec_decode/dspark/cut.py (Baseten, deepseek-ultrafast).
+vllm/models/deepseek_v41/engram_gather.py is adapted from a proposal by squibloads in 1Cat-vLLM issue #1342.
+
+vllm/multimodal/evs.py and vllm/model_executor/models/radio.py carry, below vLLM's Apache-2.0 line, an older
+NVIDIA notice. vLLM publishes both files with the same header under Apache-2.0; they are unchanged here.
