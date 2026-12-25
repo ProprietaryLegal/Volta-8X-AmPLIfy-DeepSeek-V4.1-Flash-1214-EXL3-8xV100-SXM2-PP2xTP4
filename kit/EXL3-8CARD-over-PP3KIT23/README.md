@@ -1,7 +1,7 @@
 # EXL3-8CARD-over-PP3KIT23
 
 Resident EXL3 routed experts for DeepSeek-V4.1-Flash-1214 on two stages of four V100s, over engine `f20d155` with the
-published kit `PP3KIT23-over-cut` (Volta 12X AmPLIfy, release `b9adbb5`).
+published kit `PP3KIT23-over-cut` (Volta 12X AmPLIfy, release `91bb283`).
 
 | Path | What it is |
 |---|---|
@@ -27,3 +27,7 @@ layout for settings that kit 23 had only for three stages.
 and some comments were reworded. One size was removed from the list in `check_prefill.py`. After those edits we installed
 and rolled back the kit on two engine trees and compiled the four EXL3 kernels for sm_70 with no register spill. We did not
 run the published copy on the cards.
+
+**Checking the kernels on one V100.** Make a reference on the CPU with `oracle.py` (it needs a checkout of
+[exllamav3](https://github.com/turboderp-org/exllamav3) at `01194eba`), then run `check_cuda.py` and `check_decode.py`.
+`check_prefill.py` needs captured layer inputs, which we do not publish.

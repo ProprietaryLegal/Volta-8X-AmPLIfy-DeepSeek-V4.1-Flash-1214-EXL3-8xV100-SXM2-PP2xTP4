@@ -6,12 +6,38 @@ DeepSeek-V4.1-Flash-1214 on eight Tesla V100 cards: two pipeline stages of four 
 experts in card memory at 2.8 bits a weight, four slots of 524,288 tokens each, DSpark speculative decoding, and vLLM's
 OpenAI-compatible API. It writes at about 150 tokens a second and reads a 131,072-token prompt in about 29 seconds.
 
-The engine is PLI Labs' copy of [1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM), the SM70 fork of vLLM. This build's change
-is one kit, [`kit/EXL3-8CARD-over-PP3KIT23`](kit/EXL3-8CARD-over-PP3KIT23/): fifteen engine files, five CUDA sources and
-the settings. This repository holds no weights and no compiled libraries, and it downloads nothing.
+The engine is PLI Labs' copy of [1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM), the SM70 fork of vLLM; its whole source
+with every change of this build is in [`engine/src`](engine/src), the kernels are in [`kernels/`](kernels).
+
+> Until 2026-12-25 this repository held **Volta sPLIt**, our build of November for DeepSeek-V4.1-Flash-1017. It is kept as a record on the branch
+> [volta-split-1017](https://github.com/ProprietaryLegal/Volta-8X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-8xV100-SXM2-PP2xTP4/tree/volta-split-1017).
+
+## Run it
+
+```sh
+sudo apt-get update && sudo apt-get install -y git          # Ubuntu 24.04
+git clone https://github.com/ProprietaryLegal/Volta-8X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-8xV100-SXM2-PP2xTP4 volta-8x
+cd volta-8x
+sudo apt-get install -y $(cat config/apt-packages.txt)
+scripts/install.sh                                          # check, compiler, engine, weights, conversion, start, smoke test
+```
+
+You need eight V100-SXM2 32 GB on two NVLink boards of four, an NVIDIA driver from 550 to 580 and about 670 GB of drive
+([what it needs](#what-it-needs)). The scripts fetch the rest from its publishers, with fixed versions and checksums: NVIDIA's
+compiler, the Python packages and the weights (318 GB). They build the engine and 20 kernel libraries and convert the weights.
+Each step alone, the settings and what to do when something fails: [RUNNING.md](RUNNING.md).
+
+**What was tested, 2026-12-25.** In an empty Ubuntu 24.04 container these scripts fetched the compiler and the Python packages and built the
+engine and all 20 kernel libraries. The result loads, and every library holds the same code as the one we measured with. From the public weights
+the programs in `convert/` made every model file: the 160 of the experts, the dense weights, the drafter and the Engram tables. The dense weights and
+the Engram tables are equal to the files we measured with, and in the four layers of experts we compared no bit differed from ours. `scripts/weights.sh`
+then checked the 53 whole files, and `scripts/convert.sh` ran from its first line to its last, with 38 of the 40 expert layers and the Engram tables
+already converted. **Not run:** a start on real cards by these scripts, the 318 GB download in one go, and any machine but ours. The figures below are
+from the same engine source, switches and weights, installed by hand, with the experts spread over the cards by a count of our own.
 
 Routed experts: [Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw)
-(MIT), made from [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214).
+(MIT). Dense weights, Engram tables and drafter: [LibertAIDAI/DeepSeek-V4.1-Flash-1214-NVFP4](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-NVFP4)
+(MIT). Both are made from [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214).
 
 ## Speed
 
@@ -74,12 +100,11 @@ the other four. During long reads the first stage is held to about 1,250 MHz by 
 - Eight V100-SXM2 32 GB cards as two NVLink boards of four. Tensor parallelism stays inside a board; the one pipeline
   hand-off goes over PCIe. Good cooling: we stop a run at 80 C, and a longer read in an earlier card order got there.
 - PCIe ACS redirect cleared above the cards. On our host direct copies between cards behind two PCIe root ports lost words
-  with no error, so we set `NCCL_P2P_LEVEL=PXB`. Compare a full message in both directions on your host before you trust it.
-- CUDA 12.x (13 dropped Volta) and Python 3.12.
-- The base engine and kit 23 of [Volta 12X AmPLIfy](https://github.com/ProprietaryLegal/Volta-12X-AmPLIfy-DeepSeek-V4.1-Flash-1214-NVFP4-12xV100-SXM2-PP3xTP4).
-  **The published files alone do not boot this build**: some of kit 23's modules are withheld, among them the one that
-  holds the conversation memory ([NOT-YET-PUBLISHED.md](NOT-YET-PUBLISHED.md)). The EXL3 kernels, the packer and the
-  loader are all here.
+  with no error, so we set `NCCL_P2P_LEVEL=PXB`. `scripts/check.sh` compares full messages between the cards of your machine.
+- An NVIDIA driver from 550 to 580 (580 is the last series for the V100). The compiler (CUDA 12.8, 12.6 and 12.4) and the Python
+  packages come with the scripts; Python 3.12 and gcc come from Ubuntu 24.04.
+- 64 GiB of memory (we have not tried less than our machine's 1 TB) and drive space: 30 GB for the build, 318 GB for the
+  downloaded weights until they are converted, 317 GB for the converted model, on NVMe.
 
 ## How it works
 
@@ -108,6 +133,12 @@ writing. The scores in 21 of those (the later positions) differed by a mean KL o
 
 ## Limits
 
+- **A bare "Hi" often gets a broken answer.** Without a system prompt, 18 of 36 short greetings came back with stray line breaks or
+  tags ("Hi" 9 of 12, "Hello" 9 of 12, "Good morning" 0 of 12). We counted them on 2026-12-24 on a later state of this engine with the
+  same weights, not on the state of 2026-12-21 that is published here; it has no fix either, so expect the same. This is a fault of the
+  1214 weights, not of the installation: others report it on other engines, [sglang #58929](https://github.com/sgl-project/sglang/pull/58929)
+  and [vLLM #77409](https://github.com/vllm-project/vllm/pull/77409), both open on that day. A longer prompt is the way round it: our
+  check marked none of 94 prompts of 20 tokens or more as broken and left two open. A one-line system prompt was not enough.
 - Restoring a conversation from disk is off: after a restart the restored chat gave a different answer, and we have not
   found where it first differs. A chat continued from memory can also differ from a cold read of the same text.
 - One request a step: prompts sent together share one reading speed.
@@ -117,15 +148,16 @@ writing. The scores in 21 of those (the later positions) differed by a mean KL o
 
 ## Running it
 
-[RUNNING.md](RUNNING.md) has the steps: pack the experts, build the libraries, apply the kit, set the switches. `make test`
-checks the kit's digests and the figures on this page; `make check` scans for files that do not belong here.
+[Run it](#run-it) above, [RUNNING.md](RUNNING.md) for every step. `make test` checks the scripts' lists, the kit's digests and the
+figures on this page; `make check` scans for files that do not belong here. The first release published this build's changes as
+a kit, [`kit/EXL3-8CARD-over-PP3KIT23`](kit/EXL3-8CARD-over-PP3KIT23/). It stays as history; nothing has to be applied any more.
 
 ## Related builds and research
 
 [Volta 12X AmPLIfy](https://github.com/ProprietaryLegal/Volta-12X-AmPLIfy-DeepSeek-V4.1-Flash-1214-NVFP4-12xV100-SXM2-PP3xTP4) ·
 [Volta Max uPLIft](https://github.com/ProprietaryLegal/Volta-Max-uPLIft-FP4-DeepSeek-V4.1-Flash-1017-NVFP4-8xV100-SXM2-PP2xTP4) ·
 [Volta Full NVFP4](https://github.com/ProprietaryLegal/Volta-Full-NVFP4-DeepSeek-V4.1-Flash-8xV100) ·
-[Volta sPLIt](https://github.com/ProprietaryLegal/Volta-sPLIt-DeepSeek-V4.1-Flash-1017-8xV100-SXM2-PP2xTP4) ·
+[Volta sPLIt](https://github.com/ProprietaryLegal/Volta-8X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-8xV100-SXM2-PP2xTP4/tree/volta-split-1017) ·
 [volta-v100-research](https://github.com/ProprietaryLegal/volta-v100-research)
 
 ## Work with PLI Labs

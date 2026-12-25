@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import numpy as np
+import torch
+
+from vllm.v1.outputs import DraftTokenIds
+from vllm.v1.worker.gpu.async_utils import async_copy_to_np
+from vllm.v1.worker.gpu.input_batch import InputBatch
+
+
+class DraftTokensHandler:
+    def __init__(self, device: torch.device | None = None):
+        self.device = device
+        self.copy_stream = torch.cuda.Stream(device)
+        self.copy_event = torch.cuda.Event()
+
+        self.req_ids: list[str] = []
+        self.draft_tokens_np: np.ndarray | None = None
+        # One count for the batch, or one per request (DSpark's confidence cut).
+        self.num_draft_tokens: int | np.ndarray = 0
+
+    def set_draft_tokens(
+        self,
+        input_batch: InputBatch,
+        draft_tokens: torch.Tensor,
+        num_draft_tokens: int | np.ndarray | None = None,
+    ) -> None:
+        self.req_ids = input_batch.req_ids
+        if num_draft_tokens is None:
+            num_draft_tokens = draft_tokens.shape[1]
+        if isinstance(num_draft_tokens, np.ndarray):
+            if num_draft_tokens.shape != (len(self.req_ids),):
+                raise ValueError(
+                    "per-request num_draft_tokens must have one entry per request: "
+                    f"{num_draft_tokens.shape} for {len(self.req_ids)} requests"
+                )
+            widest = int(num_draft_tokens.max(initial=0))
+            if int(num_draft_tokens.min(initial=0)) < 0 or widest > draft_tokens.shape[1]:
+                raise ValueError(
+                    "num_draft_tokens must be within the proposal tensor width"
+                )
+        else:
+            if not 0 <= num_draft_tokens <= draft_tokens.shape[1]:
+                raise ValueError(
+                    "num_draft_tokens must be within the proposal tensor width"
+                )
+            widest = num_draft_tokens
+        self.num_draft_tokens = num_draft_tokens
+        draft_tokens = draft_tokens[:, :widest]
+        if not input_batch.has_structured_output_reqs:
+            # No draft token validation needs to be performed by
+            # the scheduler for this batch.
+            self.draft_tokens_np = None
+            return
+
+        # For spec decoding + structured outputs, we must transfer the
+        # draft tokens back to the scheduler for grammar validation.
+        current_stream = torch.cuda.current_stream(self.device)
+        self.copy_stream.wait_stream(current_stream)
+        with torch.cuda.stream(self.copy_stream):
+            self.draft_tokens_np = async_copy_to_np(draft_tokens)
+            self.copy_event.record()
+
+    def get_draft_tokens(self) -> DraftTokenIds | None:
+        counts = self.num_draft_tokens
+        if self.draft_tokens_np is not None:
+            self.copy_event.synchronize()
+            draft_token_ids = self.draft_tokens_np.tolist()
+            if isinstance(counts, np.ndarray):
+                draft_token_ids = [
+                    row[: int(n)] for row, n in zip(draft_token_ids, counts, strict=True)
+                ]
+        elif isinstance(counts, np.ndarray):
+            draft_token_ids = [[-1] * int(n) for n in counts]
+        else:
+            # This case only happens when async scheduling is disabled.
+            draft_token_ids = [[-1] * counts for _ in self.req_ids]
+        return DraftTokenIds(self.req_ids, draft_token_ids)
+
+
+def get_parallel_drafting_token_id(hf_config) -> int:
+    """Resolve the mask token used by a parallel-drafting checkpoint."""
+    dflash_config = getattr(hf_config, "dflash_config", None) or {}
+    if "mask_token_id" in dflash_config:
+        return int(dflash_config["mask_token_id"])
+    if hasattr(hf_config, "pard_token"):
+        return int(hf_config.pard_token)
+    if hasattr(hf_config, "ptd_token_id"):
+        return int(hf_config.ptd_token_id)
+    if hasattr(hf_config, "dspark_noise_token_id"):
+        return int(hf_config.dspark_noise_token_id)
+    raise ValueError(
+        "Model config must specify dflash_config.mask_token_id, pard_token, "
+        "ptd_token_id, or dspark_noise_token_id for parallel drafting."
+    )

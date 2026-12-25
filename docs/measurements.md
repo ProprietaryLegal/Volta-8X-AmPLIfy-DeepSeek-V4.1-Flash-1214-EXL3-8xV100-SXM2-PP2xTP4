@@ -2,8 +2,8 @@
 
 Every figure is from this build on eight V100-SXM2 32 GB cards, 185 W a card, no clock ceiling, HBM2 at 1,053 MHz on the
 first stage and 877 MHz on the second. All prompts are public text. Greedy, one request unless stated. "Off" is the same
-EXL3 build with `env/plain.env`, "on" with `env/final.env`. The numbers behind the front page are in
-[`speed.json`](speed.json). Prompt lengths given as "about" are rounded; the speeds are those of the real length.
+EXL3 build with `env/plain.env`, "on" with `env/final.env`, both in the [kit](../kit/EXL3-8CARD-over-PP3KIT23/env). The numbers
+behind the front page are in [`speed.json`](speed.json). Prompt lengths given as "about" are rounded; the speeds are those of the real length.
 
 ## The four runs
 

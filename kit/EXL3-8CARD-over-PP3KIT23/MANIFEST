@@ -1,5 +1,5 @@
 # EXL3-8CARD-over-PP3KIT23: resident EXL3 routed experts on PP2 x TP4, over the engine f20d155 with the published PP3KIT23-over-cut
-# the base sha256 of a file that kit 23 carries is that of its PUBLISHED copy (Volta 12X AmPLIfy, release b9adbb5)
+# the base sha256 of a file that kit 23 carries is that of its PUBLISHED copy (Volta 12X AmPLIfy, release 91bb283)
 envs.py	9982e73142aaf44443197183986599ca32e4327a3d074c18020c3ff8073bf0ff	d79531b26f40d48050ec3958d58ca831a921ffc95523faff55391e9a4298c45d
 model_executor/layers/fused_moe/experts/exl3_8r/__init__.py	NEW	b432d1ed7f3790bfcd9c2ebb71ff330ad56d09555b2185a430690c59ced70207
 model_executor/layers/fused_moe/experts/exl3_8r/attach.py	NEW	1e878271b9e142ad12a223935571f372589ece5d5ba2c036022cd4f55601d50f

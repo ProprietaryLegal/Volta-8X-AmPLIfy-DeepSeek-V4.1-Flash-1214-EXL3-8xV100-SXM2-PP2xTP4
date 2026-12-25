@@ -1,0 +1,73 @@
+# The server's settings. scripts/start.sh fills in the @names@ from config/settings.env and writes the result to BUILD_DIR/run/serve.yaml.
+# Two stages of four cards, 20 layers each, every expert on the cards, four requests at once, 524,288 tokens of context each.
+model: @MODEL_DIR@/dense.gguf
+hf-config-path: @MODEL_DIR@/base
+tokenizer: @MODEL_DIR@/base
+tokenizer-mode: deepseek_v41
+served-model-name: @SERVED_MODEL_NAME@
+host: @HOST@
+port: @PORT@
+dtype: half
+quantization: gguf
+load-format: gguf
+tensor-parallel-size: 4
+pipeline-parallel-size: 2
+max-model-len: 524288
+max-num-seqs: 4
+max-num-batched-tokens: 4096
+kv-cache-memory-bytes: 268435456
+gpu-memory-utilization: 0.96
+no-enforce-eager: true
+compilation-config:
+  mode: 0
+  cudagraph_mode: FULL
+  cudagraph_capture_sizes:
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  max_cudagraph_capture_size: 6
+# The YAML loader leaves out false flags; the no- forms say it.
+no-async-scheduling: true
+enable-prefix-caching: true
+# Each answer says how many prompt tokens came from the cache.
+enable-prompt-tokens-details: true
+enable-chunked-prefill: true
+no-disable-custom-all-reduce: true
+enable-auto-tool-choice: true
+tool-call-parser: deepseek_v41
+# Thinking on by default (R1-style <think>...</think>); a request can pass
+# chat_template_kwargs {"thinking": false} or reasoning_effort.
+reasoning-parser: deepseek_v4
+default-chat-template-kwargs: '{"thinking": true}'
+model-loader-extra-config:
+  engram_path: "@MODEL_DIR@/engram.json"
+  exl3_8r_packs: "@MODEL_DIR@/experts"
+  exl3_8r_library: "@SITE@/exl3-sm70.so"  # the three other EXL3 libraries lie beside it
+speculative-config:
+  method: dspark
+  model: @MODEL_DIR@/drafter
+  quantization: fp8
+  num_speculative_tokens: 5
+  draft_load_config:
+    load_format: safetensors
+  enforce_eager: false
+kernel-config:
+  sm70_ring:
+    enabled: false
+  sm70_gguf:
+    expert_storage: original
+    expert_arena: true
+    expert_cache_host_storage: shared_original
+    expert_cache_offload_fraction: 0
+    expert_cache_spare_slots: 0
+    expert_cache_fraction: 0
+    expert_cache_host_slack: 0
+    expert_load_prefetch_banks: 1
+    expert_cache_prefill_tokens: 4096
+    dense_storage: original
+    embedding_storage: original
+    prefill_min_m: 1
+    dequant_workspace_bytes: 33554432

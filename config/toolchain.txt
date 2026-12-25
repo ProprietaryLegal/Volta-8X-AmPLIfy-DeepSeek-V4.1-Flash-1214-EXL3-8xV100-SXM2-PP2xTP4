@@ -1,0 +1,21 @@
+# NVIDIA's own component archives (https://developer.download.nvidia.com/compute/cuda/redist/), as its redistrib_12.8.1.json,
+# redistrib_12.6.3.json and redistrib_12.4.1.json list them. Columns: toolkit, sha256, bytes, path. One kernel library is compiled by 12.4, three by 12.6, all else by 12.8.
+12.8 0740e9e01e4f15e17c5ab8d68bba4f8ec0eb6b84edccba4ac45112d2d2174e4b 928524 cuda_cccl/linux-x86_64/cuda_cccl-linux-x86_64-12.8.90-archive.tar.xz
+12.8 8d566b5fe745c46842dc16945cf36686227536decd2302c372be86da37faca68 1354240 cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.8.90-archive.tar.xz
+12.8 dbf41355a0f7a8aa491c1839a6c6ff8df02cdb6c6eefd66360543616c1b4980f 207644 cuda_cuobjdump/linux-x86_64/cuda_cuobjdump-linux-x86_64-12.8.90-archive.tar.xz
+12.8 9961b3484b6b71314063709a4f9529654f96782ad39e72bf1e00f070db8210d3 79015464 cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.8.93-archive.tar.xz
+12.8 8ac63f4079c47707ec958af3a97ceeb18194e16827a2766058f5872f6c3412ae 5085152 cuda_nvdisasm/linux-x86_64/cuda_nvdisasm-linux-x86_64-12.8.90-archive.tar.xz
+12.8 d68109dcbf59691909c05b01213e5c3d19b4b27f7e7c18e42c6adc0a7f4f6f31 124456 cuda_nvml_dev/linux-x86_64/cuda_nvml_dev-linux-x86_64-12.8.90-archive.tar.xz
+12.8 992f5e4d95cb499f41e442245efa877dbd60c711451afe680a26700d61eb3843 114287212 cuda_nvrtc/linux-x86_64/cuda_nvrtc-linux-x86_64-12.8.93-archive.tar.xz
+12.8 7755524026d30e2c211d793392166517e379724d19eb9e8e352693f7d5fa0c95 49052 cuda_nvtx/linux-x86_64/cuda_nvtx-linux-x86_64-12.8.90-archive.tar.xz
+12.8 f97b3779e909caa5edf56606432ec1dd3173a5d3d503ef39f367467dbdb006b7 16180 cuda_profiler_api/linux-x86_64/cuda_profiler_api-linux-x86_64-12.8.90-archive.tar.xz
+12.8 21718957c2cf000bacd69d36c95708a2319199e39e056f8b4f0f68e3b9f323bb 938651324 libcublas/linux-x86_64/libcublas-linux-x86_64-12.8.4.1-archive.tar.xz
+12.8 aa535ceb56690518c89257d985b13d505f951e4bba7591dbfaa179fc2fff329e 322479876 libcusparse/linux-x86_64/libcusparse-linux-x86_64-12.5.8.93-archive.tar.xz
+12.8 d40ac4040aa192183a072a52cedabd23449b7dd67adbe1e760ca08162f765504 256328120 libcusolver/linux-x86_64/libcusolver-linux-x86_64-11.7.3.90-archive.tar.xz
+12.8 32a5ec30be446c1b7228d1bc502b2f029cc8b59a5e362c70d960754fa646778b 88606668 libcurand/linux-x86_64/libcurand-linux-x86_64-10.3.9.90-archive.tar.xz
+12.6 9c3145ef01f73e50c0f5fcf923f0899c847f487c529817daa8f8b1a3ecf20925 934952 cuda_cccl/linux-x86_64/cuda_cccl-linux-x86_64-12.6.77-archive.tar.xz
+12.6 f74689258a60fd9c5bdfa7679458527a55e22442691ba678dcfaeffbf4391ef9 1126072 cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.6.77-archive.tar.xz
+12.6 840deff234d9bef20d6856439c49881cb4f29423b214f9ecd2fa59b7ac323817 49996208 cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.6.85-archive.tar.xz
+12.4 e1636f27a142d24e73dfd831c54bbf5575b498fd5900648d7372fae46f824fdf 1157180 cuda_cccl/linux-x86_64/cuda_cccl-linux-x86_64-12.4.127-archive.tar.xz
+12.4 0483bff9a36e7a44465db3cd42874f6f70f019297dcf803fbefcbf58d7448c8f 1099680 cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.4.127-archive.tar.xz
+12.4 7ffba1ada0e4b8c17e451ac7a60d386aa2642ecd08d71202a0b100c98bd74681 51184484 cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.4.131-archive.tar.xz

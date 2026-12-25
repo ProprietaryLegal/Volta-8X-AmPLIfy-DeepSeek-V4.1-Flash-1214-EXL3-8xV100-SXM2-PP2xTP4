@@ -1,0 +1,17 @@
+build-essential
+ca-certificates
+curl
+g++-13
+g++-14
+gcc-13
+gcc-14
+git
+iproute2
+libnuma-dev
+libstdc++-14-dev
+patch
+pciutils
+python3.12
+python3.12-dev
+python3.12-venv
+xz-utils

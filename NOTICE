@@ -4,6 +4,15 @@ Copyright 2026 Proprietary Legal Intelligence LLC
 Original PLI Labs code and documentation are licensed under Apache-2.0 (LICENSE; also LICENSES/Apache-2.0.txt).
 
 Third-party material in this tree:
+- engine/src/: a modified copy of 1CatAI/1Cat-vLLM, itself a fork of vllm-project/vllm (both Apache-2.0), with the work of others under
+  their own licences. engine/NOTICE names each part, engine/LICENSES/ holds the licence texts and the list of changed and added files.
+- kernels/exl3/: the five sources described below for kit/*/csrc/, unchanged.
+- kernels/, the rest: v41tiles/ adapts the engine's grouped SM70 MoE code, derived from dnv2003/v100-skinny (MIT; the notice is in the
+  folder as LICENSE.v100-skinny). sparse_prefill/ is from philbert440/deepseek-v4.1-v100 (Apache-2.0) with changes. v41k/v41k.cu
+  and v41idx/v41idx_ref.cuh are from 1CatAI/1Cat-vLLM #1277 (Apache-2.0), the first with changes. The others are ours or follow the engine's Apache-2.0 code, as their headers say.
+- Fetched by the scripts, not contained here, each under its own terms: NVIDIA's CUDA toolkit components (NVIDIA's licence for them), the
+  Python packages of config/requirements.txt, llama.cpp (MIT), CUTLASS (BSD-3-Clause), Triton (MIT), FlashAttention-V100 (BSD-3-Clause)
+  and the model files (MIT).
 - kit/*/files/: engine files of 1CatAI/1Cat-vLLM and vllm-project/vllm (Apache-2.0) with this build's changes, and new
   files of ours. They keep their headers.
 - kit/*/csrc/exl3_*.cu: derived from exl3_moe_sm70.cu by Rivet Philbot (philbert440/deepseek-v4.1-v100, commit 62af69d4,
