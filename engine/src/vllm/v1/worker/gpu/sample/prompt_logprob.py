@@ -222,8 +222,11 @@ def compute_prompt_logprobs_with_chunking(
     num_prompt_logprobs: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Since materializing the full prompt logits can take too much memory,
-    # we compute it in chunks.
-    CHUNK_SIZE = 1024
+    # we compute it in chunks. 1,024 rows of V4.1 logits take 567 MiB for a
+    # moment (252 gathered, 252 put in order, 63 of this card), more than a card
+    # full of native experts can spare; 128 take 71. The V4.1 head multiplies
+    # eight rows at a time, so a multiple of 8 gives the same bytes.
+    CHUNK_SIZE = 128
     token_ids = []
     logprobs = []
     ranks = []

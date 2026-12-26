@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch.distributed import ProcessGroup
@@ -24,6 +24,10 @@ from vllm.platforms import current_platform
 from ..utils import StatelessProcessGroup
 from .base_device_communicator import DeviceCommunicatorBase
 from .collective_provider import CollectiveTrace
+
+if TYPE_CHECKING:
+    from vllm.model_executor.kernels.v41_board import Board
+    from vllm.model_executor.kernels.v41_rows_exchange import RowsExchange
 
 logger = init_logger(__name__)
 _SM70_TP4_LONG_PREFILL_BUFFER_BYTES = 8192 * 5120 * 2
@@ -129,14 +133,22 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
         from vllm.distributed.device_communicators.symm_mem import SymmMemCommunicator
 
-        self.pynccl_comm: PyNcclCommunicator | None = None
-        if self.world_size > 1:
+        self.pynccl_comm: PyNcclCommunicator | Board | None = None
+        board = (
+            envs.VLLM_V41_BOARD != "0" and "tp" in unique_name and self.world_size == 4
+        )
+        if self.world_size > 1 and not (board and envs.VLLM_V41_BOARD == "1"):
             self.pynccl_comm = PyNcclCommunicator(
                 group=self.cpu_group if tcp_store_group is None else tcp_store_group,
                 device=self.device,
             )
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)
+        if board:
+            from vllm.model_executor.kernels.v41_board import Board
+
+            with torch.cuda.device(self.device):
+                self.pynccl_comm = Board(self.cpu_group, self.device, self.pynccl_comm)
 
         self.ca_comm: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
@@ -235,6 +247,38 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 "VLLM_V41_TP_EXACT_SUM=1 requires an enabled, fully connected "
                 "TP4 custom all-reduce communicator."
             )
+        # VLLM_V41_ROWS_EXCHANGE: set while a prompt chunk's layers want only
+        # this card's rows of their sums.
+        self.rows_exchange: RowsExchange | None = None
+        if (
+            envs.VLLM_V41_ROWS_EXCHANGE != "0"
+            and "tp" in unique_name
+            and self.world_size == 4
+        ):
+            from vllm.model_executor.kernels import (
+                v41_board,
+                v41_rows_exchange,
+                v41_wires,
+            )
+
+            if not envs.VLLM_V41_HC_ROWS or self._use_exact_tp4_sum:
+                raise ValueError(
+                    "VLLM_V41_ROWS_EXCHANGE needs VLLM_V41_HC_ROWS=1 and NCCL's sums"
+                )
+            assert self.pynccl_comm is not None
+            with torch.cuda.device(self.device):
+                wires = envs.VLLM_V41_WIRES
+                check = "check" in (envs.VLLM_V41_ROWS_EXCHANGE, wires)
+                mine = (self.rank_in_group, self.cpu_group, self.device)
+                if isinstance(self.pynccl_comm, v41_board.Board):
+                    way = v41_board.RowsOnBoard if wires == "0" else v41_wires.Wires
+                    self.rows_exchange = way(*mine, self.pynccl_comm, check=check)
+                elif wires != "0":
+                    raise ValueError("VLLM_V41_WIRES needs VLLM_V41_BOARD")
+                else:
+                    self.rows_exchange = v41_rows_exchange.RowsExchange(
+                        *mine, self.pynccl_comm.all_reduce, check=check
+                    )
         if self.world_size > 1:
             self._log_all_reduce_backend_selection()
 
@@ -377,6 +421,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+        rows = self.rows_exchange
+        if rows is not None and rows.takes(input_):
+            self._collective_trace.record("rows_exchange", input_)
+            return rows.scatter(input_)
         if self._use_exact_tp4_sum:
             assert self.ca_comm is not None
             out = self.ca_comm.exact_tp4_all_reduce(input_)

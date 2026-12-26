@@ -105,6 +105,7 @@ def pp_split_problem(config, split):
 # stage it is.
 
 from dataclasses import dataclass  # noqa: E402
+from fractions import Fraction  # noqa: E402
 
 # The stage starts this build is qualified for. Anything else is refused:
 # other splits may be derivable by the rules below but were never run.
@@ -113,11 +114,73 @@ QUALIFIED_STARTS = ((0,), (0, 20), (0, 14, 28))
 # unless VLLM_V41_PP_DIAGNOSTIC_LAYOUT=1 is set: they are for test arms, never for serving.
 #   (0, 20, 28)  the mirror of KV source 20 only (no Engram hand-over, no commit on a middle stage)
 #   (0, 14, 20)  the Engram hand-over and the middle-stage commit only (no mirror)
-DIAGNOSTIC_STARTS = ((0, 20, 28), (0, 14, 20))
+#   (0, 8, 14, 28, 36)  five stages on three boards, two worker processes on a card of the first two: a long
+#                read runs layers 0-20 alone, and here they are spread over all three boards
+#   (0, 14, 36)  three stages on two boards, two worker processes on a card of the first: the same for the
+#                eight-card build, whose first board had all but one of those layers
+DIAGNOSTIC_STARTS = ((0, 20, 28), (0, 14, 20), (0, 14, 36), (0, 8, 14, 28, 36))
 DIAGNOSTIC_KNOB = "VLLM_V41_PP_DIAGNOSTIC_LAYOUT"
+# The board each stage runs on, where that is not one board a stage. A board named twice carries two workers on each
+# of its cards; they run under one MPS service (without it a receive that waits on a card holds up the other worker).
+STAGE_BOARDS = {(0, 14, 36): (0, 1, 0), (0, 8, 14, 28, 36): (0, 1, 2, 1, 0)}
+
+
+@dataclass(frozen=True)
+class Seat:
+    """Where one worker runs: its card among the visible ones, and its share of what that card has left after warm-up."""
+
+    card: int
+    share: Fraction
+
+    @property
+    def shared(self) -> bool:
+        return self.share < 1
+
+
+def worker_seats(stages: int, tp: int) -> tuple[Seat, ...]:
+    """The seat of every worker, by rank: its own card, except in a layout of STAGE_BOARDS (VLLM_PP_LAYER_PARTITION)."""
+    import os
+
+    alone = tuple(Seat(rank, Fraction(1)) for rank in range(stages * tp))
+    if os.environ.get(DIAGNOSTIC_KNOB, "0") != "1":
+        return alone
+    text = os.environ.get("VLLM_PP_LAYER_PARTITION", "")
+    counts = [int(n) for n in text.split(",") if n]
+    starts = tuple(sum(counts[:i]) for i in range(len(counts)))
+    boards = STAGE_BOARDS.get(starts)
+    if boards is None and stages < 4:
+        return alone
+    if boards is None or len(boards) != stages:
+        raise ValueError(f"V4.1: no board is named for {stages} stages of layers {text!r} (STAGE_BOARDS)")
+    seats = []
+    for stage, board in enumerate(boards):
+        # The earlier stage of a shared card reads whole prompt chunks; the later one, past the last KV source, only
+        # a prompt's last rows.
+        if boards.count(board) == 1:
+            share = Fraction(1)
+        else:
+            share = Fraction(3, 4) if boards.index(board) == stage else Fraction(1, 4)
+        seats += [Seat(board * tp + i, share) for i in range(tp)]
+    return tuple(seats)
+
+
+def require_one_split(switch: str, stages: int, tp: int) -> None:
+    """For a switch whose launches hold their units while they wait for the other three cards.
+
+    Beside another worker's launches on the same cards such a wait can stand still for ever (seen with five stages)
+    unless every launch has the same split of the on-chip memory. So: refused in such a layout without ONE_SPLIT.
+    """
+    import vllm.envs as envs
+
+    if not envs.VLLM_V41_ONE_SPLIT and any(seat.shared for seat in worker_seats(stages, tp)):
+        raise ValueError(f"{switch} needs VLLM_V41_ONE_SPLIT=1 where two workers share a card: its waits can stand still for ever")
+
 
 KV_ROW_WIDTH = 512
 INDEX_KEY_WIDTH = 128
+# Layer 14's looked-up table rows of one token as they lie in the sidecar:
+# 24 rows of 144 bytes, in 32-bit words.
+ENGRAM_ROW_WORDS = 24 * 144 // 4
 
 
 @dataclass(frozen=True)
@@ -133,7 +196,9 @@ class StagePlan:
     residual the layer would receive (the first stage holds the Engram sidecar
     reader and the hash state; the layer's Engram weights are built and loaded
     there, and nothing of Engram crosses the boundary). ``tail_engram`` is the
-    next stage's such layer, on the stage that applies it. ``commits`` says
+    next stage's such layer, on the stage that applies it. When that is the
+    second stage, the first hands it that layer's looked-up rows, still packed
+    (``sends_engram`` is the layer). ``commits`` says
     the stage holds committed per-step state (Engram hash history on the first
     stage, ratio-2 compressor states wherever their source layers are).
     """
@@ -147,6 +212,7 @@ class StagePlan:
     export_source: int | None
     upstream_engram: int | None
     tail_engram: int | None
+    sends_engram: int | None
     commits: bool
 
     @property
@@ -178,6 +244,8 @@ class StagePlan:
         keys = ["hidden", "pre"]
         if self.mirror_source is not None:
             keys += ["kv_rows", "index_keys"]
+        if self.tail_engram is not None:
+            keys += ["engram_rows"]
         return tuple(keys)
 
     @property
@@ -188,6 +256,8 @@ class StagePlan:
         keys = ["hidden", "pre"]
         if self.export_source is not None:
             keys += ["kv_rows", "index_keys"]
+        if self.sends_engram is not None:
+            keys += ["engram_rows"]
         return tuple(keys)
 
 
@@ -245,10 +315,11 @@ def stage_plans(config, starts) -> tuple[StagePlan, ...]:
                     f"V4.1 stage {rank}: KV source {mirror} has ratio "
                     f"{ratios[mirror]}; only a ratio-1 source can be mirrored"
                 )
-            if stage_of[mirror] != rank - 1:
+            if stage_of[mirror] != rank - 1 and raw[rank - 1][4] != mirror:
                 raise ValueError(
                     f"V4.1 stage {rank}: KV source {mirror} is on stage "
-                    f"{stage_of[mirror]}; a mirror is fed by the stage just before"
+                    f"{stage_of[mirror]}; a mirror is fed by the stage just before, "
+                    "which owns or mirrors it itself"
                 )
             if first not in index_sources:
                 raise ValueError(
@@ -270,10 +341,11 @@ def stage_plans(config, starts) -> tuple[StagePlan, ...]:
                     f"V4.1 stage {rank}: Engram layers {engram} must be the stage's "
                     f"first layer ({first}): the first stage applies it at its end"
                 )
-            if rank != 1:
+            if rank > 2:
                 raise ValueError(
-                    f"V4.1 stage {rank}: only the first stage (Engram reader, hash state) "
-                    "can apply the next stage's Engram"
+                    f"V4.1 stage {rank}: its Engram would be applied two stages after the "
+                    "reader; only the first stage (Engram reader, hash state) or the "
+                    "second, from handed rows, can apply the next stage's Engram"
                 )
             imported = first
         commits = rank == 0 or any(ratios[s] == 2 for s in own)
@@ -297,6 +369,7 @@ def stage_plans(config, starts) -> tuple[StagePlan, ...]:
                 export_source=None if following is None else following[4],
                 upstream_engram=imported,
                 tail_engram=None if following is None else following[5],
+                sends_engram=raw[2][5] if i == 0 and len(raw) > 2 else None,
                 commits=commits,
             )
         )

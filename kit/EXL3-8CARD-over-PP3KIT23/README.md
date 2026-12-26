@@ -1,6 +1,9 @@
 # EXL3-8CARD-over-PP3KIT23
 
-Resident EXL3 routed experts for DeepSeek-V4.1-Flash-1214 on two stages of four V100s, over engine `f20d155` with the
+**History; do not install it.** The commit it was cut against was never public, so the kit cannot be applied from what is published. The whole engine, with this change and every later one, is in
+[`engine/src`](../../engine/src); [RUNNING.md](../../RUNNING.md) builds and starts it.
+
+Resident EXL3 routed experts for DeepSeek-V4.1-Flash-1214 on two stages of four V100s, over a private engine commit with the
 published kit `PP3KIT23-over-cut` (Volta 12X AmPLIfy, release `91bb283`).
 
 | Path | What it is |

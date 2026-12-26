@@ -33,6 +33,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
 )
+from vllm.model_executor.layers.fused_moe.experts.exl3_8r import in_place
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
@@ -558,7 +559,10 @@ class MoERunner(MoERunnerInterface):
                 "actual custom op route is reported by C++ trace during CUDA "
                 "graph capture."
             )
-        states = tensor_model_parallel_all_reduce_sum2(shared_output, fused_output)
+        if in_place.takes(self._quant_method, shared_output, fused_output):
+            states = tensor_model_parallel_all_reduce(fused_output.add_(shared_output))
+        else:
+            states = tensor_model_parallel_all_reduce_sum2(shared_output, fused_output)
         return states[..., :trunc_size]
 
     def _encode_layer_name(self) -> str | LayerName:
@@ -655,9 +659,13 @@ class MoERunner(MoERunnerInterface):
         via the router, and the actual fused MoE computation. Returns
         (shared_expert_output, fused_expert_output).
         """
-        self._maybe_apply_shared_experts(
-            shared_experts_input, SharedExpertsOrder.NO_OVERLAP
+        shared_last = self._shared_experts is not None and in_place.shared_last(
+            self._quant_method, hidden_states
         )
+        if not shared_last:
+            self._maybe_apply_shared_experts(
+                shared_experts_input, SharedExpertsOrder.NO_OVERLAP
+            )
 
         if self._quant_method.is_monolithic:
             fused_out = self._quant_method.apply_monolithic(
@@ -693,6 +701,12 @@ class MoERunner(MoERunnerInterface):
                 shared_experts=self._shared_experts,
                 shared_experts_input=shared_experts_input,
             )
+
+        if shared_last:
+            with in_place.scratch(self._quant_method, hidden_states):
+                self._maybe_apply_shared_experts(
+                    shared_experts_input, SharedExpertsOrder.NO_OVERLAP
+                )
 
         self._maybe_apply_shared_experts(
             shared_experts_input,

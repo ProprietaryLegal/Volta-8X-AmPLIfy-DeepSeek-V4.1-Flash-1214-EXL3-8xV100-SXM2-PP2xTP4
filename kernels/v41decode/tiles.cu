@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-// Derived from kit 23 v41astra/attention.cu and v41astra/chain.cu.
+// Derived from the earlier build's v41astra/attention.cu and v41astra/chain.cu.
 // Only the transient key representation and operand movement change.
 #include <cuda_fp16.h>
 #include <mma.h>

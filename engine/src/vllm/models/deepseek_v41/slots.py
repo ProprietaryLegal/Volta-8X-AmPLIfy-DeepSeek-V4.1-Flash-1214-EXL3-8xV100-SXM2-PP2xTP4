@@ -34,13 +34,16 @@ pointers the graphs baked stay valid). The model state decides when
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 
 from .pp_commit import StageCommit
+from .rings_beside import RingsBeside
 
 if TYPE_CHECKING:
     from .model import DeepseekV41Model
@@ -83,6 +86,9 @@ def _fresh(tensor: torch.Tensor) -> torch.Tensor:
 
 
 class V41Slots:
+    # VLLM_V41_RINGS_BESIDE: how the rings travel to host memory; None: blocking copies.
+    beside: RingsBeside | None = None
+
     def __init__(self, model: DeepseekV41Model, num_slots: int, group: Any):
         from vllm.model_executor.kernels.deepseek_v41_compression import V41C2State
 
@@ -110,6 +116,9 @@ class V41Slots:
         # VLLM_V41_STORE: the module of each ring, in module order (its
         # target layer is read only by the store, ring_layers()).
         self._ring_modules: list[torch.nn.Module] = []
+        # Whoever keeps windows elsewhere for a while (prompt_tail.py) brings
+        # them back before a ring is read or written here.
+        self.before_rings: Callable[[], None] = lambda: None
         for module in model.modules():
             if "window_ring" in module._buffers:
                 add(module._buffers, "window_ring", _fresh)
@@ -150,6 +159,15 @@ class V41Slots:
         # VLLM_V41_SNAPSHOT_HIT: per slot, the host copy of its rings (None
         # until the slot's first snapshot).
         self._ring_host: list[torch.Tensor | None] = [None] * num_slots
+        if envs.VLLM_V41_RINGS_BESIDE:
+            rings = self.rings(0)
+            self.beside = RingsBeside(
+                (len(rings), *rings[0].shape), rings[0].dtype, num_slots
+            )
+            logger.info(
+                "VLLM_V41_RINGS_BESIDE=1 active: %d rings a slot, %.1f MiB of pinned host memory",
+                len(rings), num_slots * sum(r.numel() * r.element_size() for r in rings) / 2**20,
+            )
         logger.info(
             "V4.1 slots (VLLM_V41_MULTI_SEQ): %d slots; per slot %d window "
             "rings, %d C2 states, hash state %s, pending buffers, stage "
@@ -166,10 +184,25 @@ class V41Slots:
 
     # -- VLLM_V41_SNAPSHOT_HIT -------------------------------------------
     def rings(self, slot: int) -> list[torch.Tensor]:
-        """The slot's window rings, in module order."""
+        """The slot's window rings, in module order. Whoever asks may write them."""
+        self.before_rings()
+        if self.beside is not None:
+            self.beside.settle(slot)
         return [
             values[slot] for _, key, values in self._entries if key == "window_ring"
         ]
+
+    def before_forward(self) -> None:
+        """The bound slot's rings are about to be written by a forward."""
+        if self.beside is not None:
+            self.beside.settle(self.current)
+
+    def _host_rings(self, slot: int) -> torch.Tensor:
+        """The slot's host copy, complete."""
+        host = self._ring_host[slot]
+        if host is None:
+            raise RuntimeError(f"V4.1 slots: slot {slot} has no ring snapshot")
+        return host if self.beside is None else self.beside.host(slot)
 
     def ring_host_bytes(self) -> int:
         """Host memory of the ring snapshots of all slots (0 before the first)."""
@@ -184,8 +217,12 @@ class V41Slots:
 
     def snapshot_rings(self, slot: int) -> None:
         """Copy the slot's rings to host memory (pageable: nothing is pinned
-        or registered with the driver)."""
+        or registered with the driver). VLLM_V41_RINGS_BESIDE: they are only
+        noted here, and go when ``beside.depart`` says so."""
         rings = self.rings(slot)
+        if self.beside is not None:
+            self._ring_host[slot] = self.beside.take(slot, rings)
+            return
         host = self._ring_host[slot]
         if host is None:
             host = torch.empty((len(rings), *rings[0].shape), dtype=rings[0].dtype)
@@ -224,16 +261,19 @@ class V41Slots:
     def ring_snapshot(self, slot: int) -> torch.Tensor:
         """VLLM_V41_STORE: the slot's host ring snapshot (taken at the
         forward that ended the prompt), rings in ring_layers order."""
-        host = self._ring_host[slot]
-        if host is None:
-            raise RuntimeError(f"V4.1 slots: slot {slot} has no ring snapshot")
+        return self._host_rings(slot)
+
+    def rings_on_host(self, slot: int) -> torch.Tensor:
+        """VLLM_V41_STORE_MARKS: the slot's rings as they stand now, copied to
+        host memory of their own (the slot's snapshot is not touched)."""
+        rings = self.rings(slot)
+        host = torch.empty((len(rings), *rings[0].shape), dtype=rings[0].dtype)
+        copy_rings_to_host(rings, host)
         return host
 
     def restore_rings(self, slot: int) -> None:
         """Copy the slot's last snapshot back into its rings."""
-        host = self._ring_host[slot]
-        if host is None:
-            raise RuntimeError(f"V4.1 slots: slot {slot} has no ring snapshot")
+        host = self._host_rings(slot)
         copy_rings_from_host(self.rings(slot), host)
 
     def bind(self, slot: int) -> None:

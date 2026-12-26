@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from vllm.entrypoints import kept_chat
+
 
 class AnthropicError(BaseModel):
     """Error structure for Anthropic API"""
@@ -144,10 +146,20 @@ class AnthropicMessagesRequest(BaseModel):
         ),
     )
 
+    # VLLM_V41_TWICE: this request's own on or off; None: the server's default.
+    think_twice: bool | None = None
+
     # Named so that they are refused, not dropped (AnthropicServingMessages.
     # _refuse_dropped_fields): this route passes neither to the engine.
     vllm_xargs: dict[str, Any] | None = None
     cache_salt: str | None = None
+
+    if kept_chat.ON:
+
+        @field_validator("messages", mode="wrap")
+        @classmethod
+        def _keep_checked_messages(cls, value, handler):
+            return kept_chat.KEPT.check(value, handler)
 
     @field_validator("model")
     @classmethod
@@ -251,6 +263,13 @@ class AnthropicCountTokensRequest(BaseModel):
             "Will be accessible by the template."
         ),
     )
+
+    if kept_chat.ON:
+
+        @field_validator("messages", mode="wrap")
+        @classmethod
+        def _keep_checked_messages(cls, value, handler):
+            return kept_chat.KEPT.check(value, handler)
 
     @field_validator("model")
     @classmethod

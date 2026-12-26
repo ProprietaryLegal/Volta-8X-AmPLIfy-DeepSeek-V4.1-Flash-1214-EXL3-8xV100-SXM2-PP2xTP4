@@ -36,7 +36,9 @@ from vllm.platforms import current_platform
 from vllm.transformers_utils.gguf_tensor_reader import quant_size, quant_type_name
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.experts.exl3_8r.mixed import Mixed, WholeNative
     from vllm.model_executor.layers.fused_moe.experts.exl3_8r.runtime import Experts
+    from vllm.model_executor.layers.fused_moe.experts.exl3_8r.send6 import Unsent
     from vllm.model_executor.layers.quantization.gguf import GGUFConfig
 
 
@@ -225,7 +227,10 @@ class GGUFNativeMoEMethod(FusedMoEMethodBase):
         self.nvfp4_8r = getattr(quant_config, "nvfp4_8r", None)
         self.native_moe = None
         self.exl3_8r = quant_config.exl3_8r
-        self.exl3_moe: Experts | None = None
+        self.exl3_moe: Experts | Mixed | WholeNative | None = None
+        # VLLM_V41_EXL3_SEND6: while set, a round's experts stop before their sum and leave it here.
+        self.exl3_hold = False
+        self.exl3_unsent: Unsent | None = None
 
     @property
     def topk_indices_dtype(self):
@@ -505,11 +510,18 @@ class GGUFNativeMoEMethod(FusedMoEMethodBase):
         if self.exl3_8r is not None:
             if self.exl3_moe is None or layer.expert_map is not None:
                 raise RuntimeError(f"{layer.layer_name}: invalid EXL3 rank binding")
-            return self.exl3_moe.forward(
+            inputs = (
                 x.contiguous(),
                 topk_ids.to(torch.int32).contiguous(),
                 topk_weights.contiguous(),
             )
+            if self.exl3_hold:
+                from vllm.model_executor.layers.fused_moe.experts.exl3_8r import send6
+
+                # The caller takes the routes from exl3_unsent; the runner hands x on.
+                self.exl3_unsent = send6.start(self.exl3_moe, *inputs)
+                return x
+            return self.exl3_moe.forward(*inputs)
         if self.nvfp4_8r is not None:
             return self._apply_nvfp4_8r(layer, x, topk_weights, topk_ids)
         ids = topk_ids.to(torch.int32).contiguous()

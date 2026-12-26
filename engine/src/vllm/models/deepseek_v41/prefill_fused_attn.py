@@ -4,8 +4,7 @@
 sparse attention.
 
 The kernel is philbert440/deepseek-v4.1-v100 ``csrc/ds41_sparse_prefill_sm70.cu``
-(Apache-2.0, upstream 23cec6a9fc, with PLI Labs' exact mode added; its source
-is ``kernels/sparse_prefill``), built for sm_70 and imported
+(Apache-2.0, upstream 23cec6a9fc, unmodified), prebuilt for sm_70 and imported
 by path from ``VLLM_V41_PREFILL_FUSED_SO``. One CTA per (query, 16 heads) reads
 its window rows (FP16) and compressed rows (packed FP4 E2M1 x E4M3/16, 288 B,
 the same record as ``kv_pack.unpack_c_row``) by row id, with WMMA QK / PV, FP32
@@ -133,6 +132,16 @@ def window_ids(positions, valid, tokens_in_ring: int, window: int) -> torch.Tens
     return torch.where(keep, ids, -1)
 
 
+def dead_window(positions: torch.Tensor, floor: int, window: int) -> torch.Tensor | None:
+    """VLLM_V41_LAST_ROWS: which window slots of the first rows lie at positions below ``floor``, the first
+    position that may be read. No row from the ``window``-th on reaches below it: the chunk starts there or
+    behind it. None: there is nothing to leave out."""
+    if not floor or not len(positions):
+        return None
+    first = positions[: window - 1].to(torch.int64)
+    return first[:, None] - window + 1 + torch.arange(window, device=positions.device) < floor
+
+
 def compressed_ids(positions, valid, topk, ratio: int, hot_rows: int) -> torch.Tensor:
     """[T, K] int64 ids into the hot ring."""
     index = topk.to(torch.int64)
@@ -156,7 +165,11 @@ def attend(
     packed,
     mode: int = MODE,
     flavor: int = FLAVOR,
+    floor: int = 0,
+    over_query: bool = False,
 ) -> torch.Tensor:
+    if over_query and mode != 3:
+        raise ValueError("only mode 3 has read a slice's query before it writes the answer")
     ext = extension()
     tokens = q.shape[0]
     if window_values.shape != (tokens, 512) or window_values.dtype != torch.float16:
@@ -184,9 +197,9 @@ def attend(
                 if not ops._ATTN_FUSED:
                     raise ValueError("mode 3 requires VLLM_V41_ATTN_FUSED")
                 query = q.contiguous()
-                output = torch.empty_like(query)
+                output = query if over_query else torch.empty_like(query)
                 _production_pass(0, query, positions, valid, attn_sink, window_ring, window_values,
-                                 window, ratio, topk, packed, output)
+                                 window, ratio, topk, packed, output, floor)
                 return output
     rows = torch.cat([window_ring, window_values])
     if direct and _PREFILL_IDS:
@@ -203,8 +216,13 @@ def attend(
         else:
             hot = rows.new_empty((0, PACKED_ROW), dtype=torch.uint8)
             cidx = widx.new_empty((tokens, 0))
+    dead = dead_window(positions, floor, window)
+    if dead is not None:
+        widx[: len(dead)].masked_fill_(dead, -1)
+        if unused is not None:
+            unused[: len(dead), :window].logical_or_(dead)
     query = q if q.is_contiguous() and q.data_ptr() % 32 == 0 else q.contiguous()
-    output = torch.empty_like(query)
+    output = query if over_query else torch.empty_like(query)
     if mode == 3:
         from vllm.models.deepseek_v41 import attention_ops as ops
 
@@ -227,7 +245,7 @@ def attend(
                             warp_pass=warp_pass, include_tail=include_tail, banks=banks)
         if whole < tokens:
             _production_pass(whole, query, positions, valid, attn_sink, window_ring, window_values, window, ratio,
-                             topk, packed, output)
+                             topk, packed, output, floor)
         return output
     ext.fwd(query, rows, widx, hot, cidx, attn_sink.contiguous(), 512**-0.5, output, mode, flavor)
     return output
@@ -237,7 +255,7 @@ PASS = 64  # attention_ops.attend_paged_latents tokens_per_pass (production defa
 
 
 def _production_pass(first, q, positions, valid, attn_sink, window_ring, window_values, window, ratio, topk,
-                     packed, result) -> None:
+                     packed, result, floor: int = 0) -> None:
     """Production's per-pass body of attend_paged_latents for its LAST pass [first, T) (T - first < 64), with
     the packed or ring gather, then _attend_fused. Bit-equal to production by construction."""
     from vllm.models.deepseek_v41 import attention_ops as ops
@@ -295,6 +313,11 @@ def _production_pass(first, q, positions, valid, attn_sink, window_ring, window_
             TOPK=0,
             RING=ops.WINDOW_RING,
         )
+    dead = dead_window(positions, floor, window)
+    if dead is not None and first < len(dead):
+        dead = dead[first:last]
+        keys[: len(dead), :window].masked_fill_(dead[:, :, None], 0)
+        unused[: len(dead), :window].logical_or_(dead)
     scores = torch.empty(n, heads, width, dtype=torch.float32, device=q.device)
     ops._attend_fused(q[first:last], keys, unused, 512**-0.5, attn_sink, result[first:last], scores)
 

@@ -14,3 +14,13 @@ class UvaBuffer:
         self.cpu = torch.zeros(size, dtype=dtype, device="cpu")
         self.np = self.cpu.numpy()
         self.uva = self.cpu
+
+    def mark(self) -> "Passed":
+        return Passed()
+
+
+class Passed:
+    """Work on the CPU is done when the call that started it returns."""
+
+    def query(self) -> bool:
+        return True

@@ -1,5 +1,5 @@
 # NVIDIA's own component archives (https://developer.download.nvidia.com/compute/cuda/redist/), as its redistrib_12.8.1.json,
-# redistrib_12.6.3.json and redistrib_12.4.1.json list them. Columns: toolkit, sha256, bytes, path. One kernel library is compiled by 12.4, three by 12.6, all else by 12.8.
+# redistrib_12.6.3.json and redistrib_12.4.1.json list them. Columns: toolkit, sha256, bytes, path. Each entry of kernels/libraries.toml names its release; without a name it is 12.8.
 12.8 0740e9e01e4f15e17c5ab8d68bba4f8ec0eb6b84edccba4ac45112d2d2174e4b 928524 cuda_cccl/linux-x86_64/cuda_cccl-linux-x86_64-12.8.90-archive.tar.xz
 12.8 8d566b5fe745c46842dc16945cf36686227536decd2302c372be86da37faca68 1354240 cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.8.90-archive.tar.xz
 12.8 dbf41355a0f7a8aa491c1839a6c6ff8df02cdb6c6eefd66360543616c1b4980f 207644 cuda_cuobjdump/linux-x86_64/cuda_cuobjdump-linux-x86_64-12.8.90-archive.tar.xz

@@ -56,6 +56,9 @@ def test_greedy_graph_dispatch_keeps_caps_and_random_sampling_path(
     proposer._static_draft_vocab = None
     proposer._anchor_indices = torch.zeros(1, device="cuda", dtype=torch.int64)
     proposer.input_ids = torch.tensor([9, 0, 0, 0, 0], device="cuda", dtype=torch.int32)
+    # What a random row's draws are keyed by with VLLM_V41_COUPLED_DRAFTS=1.
+    proposer.device, proposer.max_batch_size = torch.device("cuda"), 1
+    proposer.positions = torch.arange(5, device="cuda")
     called = []
 
     def graph(hidden, anchor):
@@ -68,7 +71,12 @@ def test_greedy_graph_dispatch_keeps_caps_and_random_sampling_path(
         "_sample_from_logits",
         lambda logits, metadata: (logits.argmax(-1), None),
     )
-    metadata = cast(SamplingMetadata, SimpleNamespace(all_greedy=all_greedy))
+    # As the engine makes it: no temperature only where every row is greedy.
+    temperature = None if all_greedy else torch.ones(1, device="cuda")
+    metadata = cast(
+        SamplingMetadata,
+        SimpleNamespace(all_greedy=all_greedy, temperature=temperature),
+    )
     ids, probabilities = proposer._sample_draft_tokens(
         torch.zeros(5, 2, device="cuda"),
         metadata,

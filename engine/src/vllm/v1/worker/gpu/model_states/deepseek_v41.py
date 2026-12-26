@@ -37,7 +37,7 @@ the temperature, which the speculator reads without a sync.
 
 import time
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import cached_property
 from importlib import import_module
@@ -47,18 +47,24 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_rank
 from vllm.distributed.ec_transfer import has_ec_transfer
 from vllm.distributed.kv_transfer import has_kv_transfer_group
 from vllm.logger import init_logger
+from vllm.models.deepseek_v41 import card_limit, last_rows, read_half
+from vllm.models.deepseek_v41.non_bos_guard import BOS
+from vllm.models.deepseek_v41.rings_beside import SWITCH as RINGS_BESIDE
+from vllm.models.deepseek_v41.run_ahead import prompt_step, runs_ahead
 from vllm.sampling_params import SamplingType
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.core.sched.v41_multi_seq import (
     SNAPSHOT_HIT_KNOB,
     RingPath,
     RingTrack,
+    rounds_ahead,
     snapshot_hit_requested,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -137,7 +143,10 @@ class _PrefillSkip:
         *,
         prompt_logprobs: bool,
         routed_experts: bool,
-    ) -> bool:
+        cut: last_rows.Cut | None = None,
+    ) -> tuple[bool, last_rows.Cut | None]:
+        """Whether the step stops behind the last KV source, and else what
+        VLLM_V41_LAST_ROWS' ``cut`` leaves of the layers after it."""
         reasons = self.static_reasons or self.helpers.step_block_reasons(
             prompt_logprobs=prompt_logprobs, routed_experts=routed_experts
         )
@@ -152,13 +161,16 @@ class _PrefillSkip:
                     )
         n = batch.num_reqs
         scheduled = batch.num_scheduled_tokens[:n].tolist()
-        skip = not reasons and self.helpers.skip_step(
-            batch.num_computed_tokens_np[:n].tolist(), scheduled, prompt, self.rows
+        skip = not reasons and (
+            (cut is not None and cut.skips)
+            or self.helpers.skip_step(
+                batch.num_computed_tokens_np[:n].tolist(), scheduled, prompt, self.rows
+            )
         )
         if self.report:
             for line in self.counter.step(skip, batch.req_ids[:n], scheduled):
                 logger.info("%s: %s", self.helpers.KNOB, line)
-        return skip
+        return skip, None if skip or reasons else cut
 
 
 def is_deepseek_v41(vllm_config: VllmConfig) -> bool:
@@ -197,6 +209,16 @@ class DeepseekV41ModelState(DefaultModelState):
     # VLLM_V41_STORE / VLLM_V41_STORE_DUMP (store_worker.StoreWorker), set by
     # the MULTI_SEQ adapter at its first step; None with both off.
     v41_store_worker: Any = None
+    # VLLM_V41_TWICE (think_twice_round.ThinkTwiceRounds), set by the MULTI_SEQ
+    # adapter on the last stage; told where a request goes on from.
+    twice: Any = None
+    # VLLM_V41_SHADOW, once: the next sampled count goes here and not to the
+    # model, because the round behind it is on the card already.
+    late_commit: Callable[[torch.Tensor], None] | None = None
+    # VLLM_V41_CARD_LIMIT_MIB (card_limit.Watch), set by the runner at the end of
+    # warm-up; and the length of a prompt that ended in this step, until it is told.
+    card_watch: card_limit.Watch | None = None
+    _prompt_over: int | None = None
 
     def __init__(
         self,
@@ -237,6 +259,11 @@ class DeepseekV41ModelState(DefaultModelState):
         self._snapshot_hit = snapshot_hit_requested()
         self._ring_tracks: list[RingTrack] | None = None
         self._ring_copies = [0, 0]  # snapshots, restores
+        self._rings_beside = envs.VLLM_V41_RINGS_BESIDE
+        if self._rings_beside and not self._snapshot_hit:
+            raise ValueError(f"{RINGS_BESIDE}=1 requires {SNAPSHOT_HIT_KNOB}=1")
+        # A stage that hands on has nothing more to do for this step; the last one samples and drafts first.
+        self._rings_wait_for_drafts = self._rings_beside and inner.stage.is_last
         if self._snapshot_hit:
             logger.info(
                 "%s=1 active (worker): ring snapshot after the forward that ends "
@@ -244,6 +271,21 @@ class DeepseekV41ModelState(DefaultModelState):
                 "outside both the live rings and the snapshot raises.",
                 SNAPSHOT_HIT_KNOB,
             )
+        self._run_ahead = envs.VLLM_V41_PP_RUN_AHEAD
+        # VLLM_V41_NON_BOS_GUARD: the model's binding, else None; which slots' texts begin with BOS.
+        self._opens_bind: Callable[[bool], None] | None = (
+            language_model.opens_text_bind if envs.VLLM_V41_NON_BOS_GUARD else None
+        )
+        self._bos_first = np.zeros(self.max_num_reqs, dtype=np.bool_)
+        self._last_rows = last_rows.rule()
+        self._bind_last_rows: Callable[[last_rows.Cut | None], None] | None = None
+        if self._last_rows is not None:
+            # The model refused its own configuration at construction already.
+            if not self._snapshot_hit or int(getattr(inner, "_v41_skip_rows", 0)) <= 0:
+                raise ValueError(
+                    f"{last_rows.KNOB} needs {SNAPSHOT_HIT_KNOB}=1 and VLLM_V41_PREFILL_SKIP_ROWS"
+                )
+            self._bind_last_rows = language_model.last_rows_bind
         self._prefill_skip: _PrefillSkip | None = None
         self._prompt_logprobs = np.zeros(self.max_num_reqs, dtype=np.bool_)
         rows = int(getattr(inner, "_v41_skip_rows", 0))
@@ -296,12 +338,19 @@ class DeepseekV41ModelState(DefaultModelState):
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
+        if read_half.ON and self._v41_inner.read_half is not None:
+            # A read is one request's, even where the next one goes on at the very row at which a cancelled read
+            # stopped. Its borrowed pages go back before this request's pages grow.
+            self._v41_inner.read_half.bind(None)
         params = new_req_data.sampling_params
         # Every stage sees new/resumed requests, unlike the last-stage sampler.
         # Replacing this slot also clears the prior request's logprob flag.
         self._prompt_logprobs[req_index] = (
             params is not None and params.prompt_logprobs is not None
         )
+        if self._opens_bind is not None:
+            assert new_req_data.prefill_token_ids is not None
+            self._bos_first[req_index] = new_req_data.prefill_token_ids[0] == BOS
         worker = self.v41_store_worker
         if self._paged_store is not None:
             # The runner has bound this slot. A restore copies the entire
@@ -317,9 +366,12 @@ class DeepseekV41ModelState(DefaultModelState):
                     raise TypeError("V4.1 KV pages require a RestoreOp")
                 length = max(length, op.prompt_end)
             self._paged_store.start_request(length)
+        live = False  # the request goes on from what the slot's rings hold now
         if self._snapshot_hit:
             if worker is None or not self._store_start(worker, new_req_data.req_id):
-                self._ring_start(new_req_data.num_computed_tokens)
+                live = self._ring_start(new_req_data.num_computed_tokens)
+        if self.twice is not None:
+            self.twice.starts(live)
         if new_req_data.num_computed_tokens > 0:
             # A same-session prefix hit (or a resumed request): rewind the
             # private state to the cached position. prefill_token_ids holds
@@ -367,19 +419,23 @@ class DeepseekV41ModelState(DefaultModelState):
             # The scheduler's value: both read VLLM_V41_PREFILL_SKIP_ROWS
             # through prefill_skip.skip_rows() (model.py: _v41_skip_rows).
             rows = int(getattr(self._v41_inner, "_v41_skip_rows", 0))
-            self._ring_tracks = [RingTrack(rows) for _ in range(slots.num_slots)]
+            self._ring_tracks = [
+                RingTrack(rows, self._last_rows, rounds_ahead()) for _ in range(slots.num_slots)
+            ]
         return slots
 
-    def _ring_start(self, at: int) -> None:
+    def _ring_start(self, at: int) -> bool:
         """A request starts at ``at`` in the bound slot (the runner bound the
         step's slot before add_requests). RingTrack.start raises when neither
-        the live rings nor the snapshot hold the rows before ``at``."""
+        the live rings nor the snapshot hold the rows before ``at``. Returns
+        whether the live rings do."""
         slots = self._ring_slots()
         assert self._ring_tracks is not None
         slot = slots.current
         track = self._ring_tracks[slot]
-        if track.start(at) is not RingPath.RESTORE:
-            return
+        path = track.start(at)
+        if path is not RingPath.RESTORE:
+            return path is RingPath.LIVE
         began = time.perf_counter()
         slots.restore_rings(slot)
         self._ring_copies[1] += 1
@@ -392,6 +448,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 track.snap_end,
                 (time.perf_counter() - began) * 1e3,
             )
+        return False
 
     def _store_start(self, worker: Any, req_id: str) -> bool:
         """VLLM_V41_STORE: every start joins the slot's pending save copies;
@@ -401,6 +458,21 @@ class DeepseekV41ModelState(DefaultModelState):
         assert self._ring_tracks is not None
         slot = slots.current
         return worker.start(slot, self._ring_tracks[slot], req_id)
+
+    def ring_touched(self, upto: int) -> None:
+        """VLLM_V41_SHADOW: the bound slot's rings are written up to a position, by
+        a round that may not count."""
+        slots = self._ring_slots()
+        assert self._ring_tracks is not None
+        self._ring_tracks[slots.current].touched(upto)
+
+    def before_round_ahead(self, upto: int) -> None:
+        """VLLM_V41_ROUND_AHEAD: a round of the bound slot runs before its step and
+        writes below ``upto``. Its place in the rings is counted by ``RingTrack``."""
+        if self._paged_store is not None:
+            self._paged_store.pages.ensure(upto)
+        if self._rings_beside:
+            self._ring_slots().before_forward()
 
     def _ring_forward(self, input_batch: InputBatch, req_states: RequestState) -> None:
         """After one executed forward: move the bound slot's ring positions,
@@ -423,12 +495,15 @@ class DeepseekV41ModelState(DefaultModelState):
             if worker is not None:
                 worker.after_forward(slot, input_batch.req_ids[0], False, prompt_len, start)
             return
-        first = not slots.has_ring_snapshot(slot)
+        self._prompt_over = prompt_len
+        first = not slots.has_ring_snapshot(slot) and not self._rings_beside
         if first and self.device.type == "cuda":
             # Time the copy alone: let the forward's kernels finish first.
             torch.cuda.synchronize(self.device)
         began = time.perf_counter()
         slots.snapshot_rings(slot)
+        if self._rings_beside and not self._rings_wait_for_drafts:
+            self.rings_depart()
         self._ring_copies[0] += 1
         if first:
             logger.info(
@@ -445,6 +520,19 @@ class DeepseekV41ModelState(DefaultModelState):
             # snapshot; VLLM_V41_STORE_DUMP: the save event.
             worker.after_forward(slot, input_batch.req_ids[0], True, prompt_len, start)
 
+    def rings_depart(self) -> None:
+        """VLLM_V41_RINGS_BESIDE: nobody waits for this stage any more, the rings of a prompt that ended may go."""
+        if self._rings_beside:
+            self._ring_slots().beside.depart()
+
+    def step_over(self) -> None:
+        """All that others wait for has left: what a prompt that ended in this step made the card hold."""
+        if self._prompt_over is None:
+            return
+        rows, self._prompt_over = self._prompt_over, None
+        if self.card_watch is not None:
+            self.card_watch.after_prompt(rows)
+
     @contextmanager
     def prefill_skip_context(
         self,
@@ -453,9 +541,14 @@ class DeepseekV41ModelState(DefaultModelState):
         cudagraph_mode: CUDAGraphMode,
         *,
         for_capture: bool = False,
+        for_shadow: bool = False,
     ) -> Iterator[None]:
         """Around one forward: the prefill-skip binding, then (after a forward
-        that returned) VLLM_V41_SNAPSHOT_HIT's ring positions and snapshot."""
+        that returned) VLLM_V41_SNAPSHOT_HIT's ring positions and snapshot.
+        ``for_shadow`` (VLLM_V41_SHADOW): a round ahead of its step, whose
+        positions count only when the step takes it (``_ring_forward``)."""
+        if read_half.ON and not for_capture and not input_batch.is_dummy_batch:
+            self._bind_read(input_batch, req_states)
         if (
             self._paged_store is not None
             and not for_capture
@@ -466,15 +559,100 @@ class DeepseekV41ModelState(DefaultModelState):
             # This CPU upper bound includes all scheduled speculative rows.
             # Grow before either eager execution or a full CUDA graph replay.
             self._paged_store.pages.ensure(int(input_batch.seq_lens_cpu_upper_bound[0]))
-        with self._prefill_skip_bound(
-            input_batch, req_states, cudagraph_mode, for_capture=for_capture
+        if self._rings_beside and not for_capture:
+            self._ring_slots().before_forward()
+        with (
+            self._prefill_skip_bound(
+                input_batch, req_states, cudagraph_mode, for_capture=for_capture
+            ),
+            self._ahead_step(input_batch, cudagraph_mode, for_capture),
+            self._opening(input_batch, req_states, cudagraph_mode, for_capture),
         ):
             yield
-        if not self._snapshot_hit or input_batch.is_dummy_batch or for_capture:
+        if not self._snapshot_hit or input_batch.is_dummy_batch or for_capture or for_shadow:
             return
         if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
             return
         self._ring_forward(input_batch, req_states)
+
+    def _bind_read(self, input_batch: InputBatch, req_states: RequestState) -> None:
+        """VLLM_V41_READ_HALF: whether this forward is several chunks of a lone read. Any other ends the
+        read, and its borrowed pages go back before a chat's own pages may grow into them."""
+        rows, side = int(input_batch.num_scheduled_tokens[0]), self._v41_inner.read_half
+        if not read_half.is_step(rows):
+            if side is not None:
+                side.bind(None)
+            return
+        if side is None or input_batch.num_reqs != 1:
+            raise RuntimeError(
+                f"{read_half.KNOB}: a step of {rows} rows for {input_batch.num_reqs} requests "
+                f"({'no' if side is None else 'both'} boards ready)"
+            )
+        side.bind(read_half.Step(
+            self._v41_inner.v41_slots.current,
+            int(input_batch.num_computed_tokens_np[0]),
+            int(req_states.prompt_len.np[int(input_batch.idx_mapping_np[0])]),
+            rows,
+        ))
+
+    def opens_text(self, indices: list[int], req_states: RequestState) -> bool:
+        """VLLM_V41_NON_BOS_GUARD: whether row 0 of a step of these requests is the
+        begin-of-text token at position 0. Such a step takes no captured graph."""
+        if self._opens_bind is None:
+            return False
+        opens = [
+            bool(self._bos_first[i]) and int(req_states.num_computed_tokens_np[i]) == 0
+            for i in indices
+        ]
+        if any(opens) and len(opens) != 1:
+            raise RuntimeError(
+                f"VLLM_V41_NON_BOS_GUARD: a text begins in a step of {len(opens)} requests"
+            )
+        return any(opens)
+
+    @contextmanager
+    def _opening(
+        self,
+        input_batch: InputBatch,
+        req_states: RequestState,
+        cudagraph_mode: CUDAGraphMode,
+        for_capture: bool,
+    ) -> Iterator[None]:
+        """Bound for every step, so that a step run between the layers of a text's first
+        chunk (VLLM_V41_READ_SLICES) is not taken for that chunk."""
+        if self._opens_bind is None or for_capture or input_batch.is_dummy_batch:
+            yield
+            return
+        indices = input_batch.idx_mapping_np[: input_batch.num_reqs].tolist()
+        opens = self.opens_text(indices, req_states)
+        if opens and cudagraph_mode != CUDAGraphMode.NONE:
+            raise RuntimeError("VLLM_V41_NON_BOS_GUARD: a text begins in a captured graph")
+        self._opens_bind(opens)
+        try:
+            yield
+        finally:
+            self._opens_bind(False)
+
+    def _ahead_step(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        for_capture: bool,
+    ) -> AbstractContextManager[None]:
+        """VLLM_V41_PP_RUN_AHEAD: one request's short prompt step names its end."""
+        if (
+            not self._run_ahead
+            or for_capture
+            or input_batch.is_dummy_batch
+            or cudagraph_mode != CUDAGraphMode.NONE
+            or input_batch.num_reqs != 1
+        ):
+            return nullcontext()
+        rows = int(input_batch.num_scheduled_tokens[0])
+        start = int(input_batch.num_computed_tokens_np[0])
+        if start >= int(input_batch.prefill_len_np[0]) or not runs_ahead(rows):
+            return nullcontext()
+        return prompt_step(rows, start + rows)
 
     @contextmanager
     def _prefill_skip_bound(
@@ -502,19 +680,59 @@ class DeepseekV41ModelState(DefaultModelState):
         active_indices = list(req_states.req_id_to_index.values())
         if self.v41_multi_seq:
             active_indices = indices.tolist()
-        skip = state.plan(
+        skip, cut = state.plan(
             input_batch,
             req_states.prompt_len.np[indices].tolist(),
             prompt_logprobs=bool(self._prompt_logprobs[active_indices].any()),
             routed_experts=self.model_config.enable_return_routed_experts,
+            cut=self._last_rows_cut(input_batch, req_states),
         )
-        if skip and cudagraph_mode != CUDAGraphMode.NONE:
+        if (skip or cut is not None) and cudagraph_mode != CUDAGraphMode.NONE:
             raise ValueError("DeepSeek-V4.1 MRV2 skip requires eager prefill.")
+        side = self._v41_inner.read_half if read_half.ON else None
+        if side is not None and side.bound is not None and not skip:
+            raise RuntimeError(f"{read_half.KNOB}: {side.bound} does not stop behind the last KV source")
+        # VLLM_V41_PROMPT_TAIL: this step's place, for both stages alike.
+        tail = self._v41_inner.tail_side
+        if tail is not None:
+            if input_batch.num_reqs != 1:
+                raise ValueError("VLLM_V41_PROMPT_TAIL needs one request a step")
+            tail.bind(
+                self._v41_inner.v41_slots.current,
+                int(input_batch.num_computed_tokens_np[0]),
+                int(input_batch.num_scheduled_tokens[0]),
+                int(req_states.prompt_len.np[indices[0]]),
+                skip,
+            )
         try:
             state.bind(skip)
+            if cut is not None and self._bind_last_rows is not None:
+                self._bind_last_rows(cut)
             yield
         finally:
             state.bind(False)
+            if self._bind_last_rows is not None:
+                self._bind_last_rows(None)
+            if tail is not None:
+                tail.unbind()
+
+    def _last_rows_cut(
+        self, input_batch: InputBatch, req_states: RequestState
+    ) -> last_rows.Cut | None:
+        """VLLM_V41_LAST_ROWS: this forward's cut, by the bound slot's ring record."""
+        if self._last_rows is None:
+            return None
+        if input_batch.num_reqs != 1:
+            raise ValueError(f"{last_rows.KNOB} needs one request a step")
+        slots = self._ring_slots()
+        assert self._ring_tracks is not None
+        return last_rows.plan(
+            self._last_rows,
+            int(input_batch.num_computed_tokens_np[0]),
+            int(input_batch.num_scheduled_tokens[0]),
+            int(req_states.prompt_len.np[int(input_batch.idx_mapping_np[0])]),
+            self._ring_tracks[slots.current].lo,
+        )
 
     def apply_staged_writes(self) -> None:
         super().apply_staged_writes()
@@ -548,7 +766,8 @@ class DeepseekV41ModelState(DefaultModelState):
             return
         if rows is not None:
             raise ValueError(f"DeepSeek-V4.1 group commit {rows} for one request")
-        self._commit(num_sampled[:1])
+        late, self.late_commit = self.late_commit, None
+        (self._commit if late is None else late)(num_sampled[:1])
 
     def prepare_attn(
         self,

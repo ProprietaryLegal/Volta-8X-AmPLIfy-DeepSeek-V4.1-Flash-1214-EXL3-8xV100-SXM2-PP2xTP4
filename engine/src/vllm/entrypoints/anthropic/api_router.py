@@ -6,7 +6,9 @@ from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.routing import APIRoute
 
+from vllm.entrypoints import kept_chat
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
@@ -27,7 +29,27 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-router = APIRouter()
+
+class _KeptChatRequest(Request):
+    async def json(self):
+        if not hasattr(self, "_json"):
+            self._json = kept_chat.KEPT.loads(await self.body())
+        return self._json
+
+
+class _KeptChatRoute(APIRoute):
+    """VLLM_V41_KEPT_CHAT: the body's messages of an earlier request come back as the same objects (kept_chat.py)."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def read_kept(request: Request):
+            return await handler(_KeptChatRequest(request.scope, request.receive))
+
+        return read_kept
+
+
+router = APIRouter(route_class=_KeptChatRoute if kept_chat.ON else APIRoute)
 
 
 def messages(request: Request) -> AnthropicServingMessages:

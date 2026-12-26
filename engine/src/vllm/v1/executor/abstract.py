@@ -143,6 +143,13 @@ class Executor(ABC):
         """
         pass
 
+    def end_after_error(self, why: str) -> None:  # noqa: B027
+        """
+        The engine ends by an error. An executor whose workers must not leave
+        one by one ends them here; the ordinary shutdown still follows.
+        """
+        pass
+
     def determine_available_memory(self) -> list[int]:  # in bytes
         return self.collective_rpc("determine_available_memory")
 

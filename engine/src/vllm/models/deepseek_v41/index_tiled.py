@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -121,13 +122,40 @@ def scores(out, q, w, keys, positions, heads, ratio):
 #                         (a prompt step of any request; never inside a graph capture). One line a reading,
 #                         only when a counter moved. Nothing is read when the worker stops: the counts of the last
 #                         decode steps show at the next request's first prompt step.
+#   VLLM_V41_TC_BEHIND=1  the reading does not wait for the card (off by default). A reading makes the host wait until
+#                         the card has done all that was launched. In a turn the second board's host launches while the first board still
+#                         computes; the first index search of a turn, 30 s after the last reading, held it until Y's rows
+#                         were there: 292 ms, and then the card waited for the host (measured).
+#                         With the switch the card writes the counters to host memory in its own time, and a later
+#                         indexer call prints them.
 _SCORE6 = envs.VLLM_V41_SCORE6
 _TC_KNOB = "VLLM_V41_INDEX_TC"
 _TC_VALUE = os.getenv(_TC_KNOB, "0")
 if _TC_VALUE not in ("0", "1"):
     raise ValueError(f"{_TC_KNOB} must be 0 or 1, got {_TC_VALUE!r}")
 _TC = _TC_VALUE == "1"
+_TC_BEHIND = envs.VLLM_V41_TC_BEHIND
 _TC_STATE: dict = {"counters": None, "read_at": 0.0, "last": None}
+
+
+@dataclass(frozen=True)
+class _Written:
+    """The counters as they stood behind the card's work at one moment, on their way to host memory."""
+
+    values: torch.Tensor
+    done: torch.cuda.Event | None  # None: they were never on a card
+
+    @classmethod
+    def ask(cls, counters: torch.Tensor) -> _Written:
+        values = torch.empty_like(counters, device="cpu", pin_memory=counters.is_cuda)
+        values.copy_(counters, non_blocking=True)
+        return cls(values, torch.cuda.current_stream().record_event() if counters.is_cuda else None)
+
+    def arrived(self) -> bool:
+        return self.done is None or self.done.query()
+
+
+_written: _Written | None = None
 
 
 def tc_library_path() -> str:
@@ -154,11 +182,31 @@ def tc_report(force: bool = False) -> None:
         return
     if counters.is_cuda and torch.cuda.is_current_stream_capturing():
         return
+    if _TC_BEHIND and not force:
+        _tc_report_behind(counters)
+        return
     now = time.monotonic()
     if not force and now - _TC_STATE["read_at"] < _TC_SECONDS:
         return
     _TC_STATE["read_at"] = now
-    values = counters.tolist()
+    _tc_print(counters.tolist())
+
+
+def _tc_report_behind(counters: torch.Tensor) -> None:
+    global _written
+    if _written is not None:
+        if not _written.arrived():
+            return
+        logger.info_once("VLLM_V41_TC_BEHIND=1 ran: counters read without waiting for the card", scope="process", key="VLLM_V41_TC_BEHIND")
+        values, _written = _written.values.tolist(), None
+        _tc_print(values)
+    now = time.monotonic()
+    if now - _TC_STATE["read_at"] >= _TC_SECONDS:
+        _TC_STATE["read_at"] = now
+        _written = _Written.ask(counters)
+
+
+def _tc_print(values: list[int]) -> None:
     if values != _TC_STATE["last"]:
         _TC_STATE["last"] = values
         logger.info(
@@ -209,6 +257,29 @@ def push6(
     if torch.cuda.is_current_stream_capturing():
         logger.info_once("V4.1 graph captured SCORE_PUSH6", scope="process")
     return bank.result6[:, : keys.shape[0]]
+
+
+def own6(
+    bank: V41IndexBank,
+    q: torch.Tensor,
+    w: torch.Tensor,
+    keys: torch.Tensor,
+    positions: torch.Tensor,
+    valid: torch.Tensor,
+    ratio: int,
+) -> torch.Tensor:
+    """VLLM_V41_INDEX_OWN6: push6 and the choice of the best 512 places, each card a quarter of the places. [6, 512]."""
+    from vllm.model_executor.kernels.v41index_bind import TOP, search6
+
+    if bank.own6 is None:
+        raise RuntimeError("VLLM_V41_INDEX_OWN6: this store has no mailbox")
+    out = torch.empty(6, TOP, dtype=torch.int32, device=q.device)
+    search6(
+        bank.own6, bank.rank, bank.width, q.reshape(48, 128).contiguous(), w.reshape(48).contiguous(),
+        keys, positions.long(), valid, ratio, _tc_counters(out, q.shape[1]), out,
+        seek=envs.VLLM_V41_SEEK6, best=envs.VLLM_V41_BEST6,
+    )  # fmt: skip
+    return out
 
 
 def _tc_scores(out, q, w, keys, positions, heads, ratio) -> None:

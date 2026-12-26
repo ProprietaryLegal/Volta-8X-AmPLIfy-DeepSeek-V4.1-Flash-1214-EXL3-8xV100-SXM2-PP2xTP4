@@ -434,6 +434,7 @@ def _class(name, bases, methods, namespace, path):
 
 DRAFT_METHODS = (
     "compute_logits",
+    "compute_logits_rows",
     "local_logits",
     "_greedy_draft",
     "prepare_markov_shard",
@@ -452,6 +453,7 @@ def _draft_class(group, knob):
         "get_tensor_model_parallel_rank": group.rank,
         "get_tensor_model_parallel_world_size": lambda: group.tp,
         "_MARKOV_SHARD": knob,
+        "multi_rows": SimpleNamespace(current=lambda: None),  # one request
         "logger": logging.getLogger("test_markov_shard"),
     }
     methods = [_method(DRAFT, "DSparkDeepseekV41ForCausalLM", n) for n in DRAFT_METHODS]
@@ -505,6 +507,7 @@ def _draft(group, rank, knob=True, seed=8):
     draft.logits_processor = _LogitsProcessor(group)
     draft._markov = FUSED.MarkovGreedy(markov_head, embed)
     draft._markov_shard = None
+    draft._draft_tokens = None  # VLLM_V41_DRAFT_TOKENS off
     return draft
 
 

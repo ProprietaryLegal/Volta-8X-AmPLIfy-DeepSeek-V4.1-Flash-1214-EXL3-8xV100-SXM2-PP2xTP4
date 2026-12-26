@@ -42,7 +42,7 @@ logger = init_logger(__name__)
 
 
 def record_two_tier_digest(plan) -> str:
-    """VLLM_V41_STORE fingerprint (item 1 RULE.md Amendment 23): this worker's
+    """VLLM_V41_STORE fingerprint: this worker's
     two-tier stage plan as a tier digest, recorded where the store's boot
     reads it (``nvfp4_8r_tiers.LOADED_DIGEST``). It is the sha256 of the
     stage's tier arrays in layer order (HOT on the card, HOST from host RAM),

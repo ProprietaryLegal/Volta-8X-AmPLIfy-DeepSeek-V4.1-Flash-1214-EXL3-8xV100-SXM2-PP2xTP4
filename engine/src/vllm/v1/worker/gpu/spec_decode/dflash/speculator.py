@@ -539,6 +539,10 @@ class DFlashSpeculator(DraftModelSpeculator):
     def _apply_ngram_assist(self, num_reqs: int) -> None:
         """Override model proposals for ngram-hit rows, if configured."""
 
+    def _stage_target_hidden(self, hidden: torch.Tensor) -> torch.Tensor:
+        """The target's rows, at the address the context graphs read."""
+        return self.hidden_states[: len(hidden)].copy_(hidden)
+
     def _combine_aux_hidden_states(self, aux_hidden_states: list[torch.Tensor]):
         combine_aux = getattr(self.model, "combine_aux_hidden_states", None)
         if combine_aux is not None:
@@ -625,9 +629,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         else:
             hidden_states = last_hidden_states
         with record_function_or_nullcontext("dflash: stage target hidden"):
-            self.hidden_states[:num_target_tokens].copy_(
-                hidden_states[:num_target_tokens]
-            )
+            staged = self._stage_target_hidden(hidden_states[:num_target_tokens])
         if (
             getattr(self, "_debug_proposal_stages", False)
             and getattr(self, "_debug_real_proposal", False)
@@ -652,7 +654,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             # Since DFlash needs to build its own attention metadata, we must skip the
             # preparation in this path and run a minimal forward pass.
             self.model.precompute_and_store_context_kv(
-                self.hidden_states[:num_target_tokens],
+                staged,
                 self.context_positions[:num_target_tokens],
             )
             self._generate_draft(
@@ -720,7 +722,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         self._debug_proposal_stage("context kv begin")
         with record_function_or_nullcontext("dflash: materialize context kv"):
             self._precompute_context_kv(
-                self.hidden_states[:num_target_tokens],
+                staged,
                 self.context_positions[:num_target_tokens],
                 context_slots,
             )

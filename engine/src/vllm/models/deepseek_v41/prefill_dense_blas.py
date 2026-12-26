@@ -5,6 +5,8 @@
 The native artifact identity describes its historical M8188 qualification.
 The Python adapter independently admits M4092 and M4096 with the 4K switch.
 
+With VLLM_V41_UNPACK16 the matrix is unpacked in one pass into the scratch that
+wq_b and wo_b use, and nothing is owned here. Otherwise:
 Each worker device/compute-stream owns22MiB: canonical codes4MiB,
 canonical statistics2MiB and restored FP16 weights16MiB. The owner is shared
 across projections on that stream, never across independent streams. The
@@ -23,9 +25,10 @@ from typing import Protocol
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.kernels import v41_few_rows
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from . import dense_tm, prompt_cache
+from . import dense_tm, fixed_blas, prompt_cache, unpack16
 
 ADMITTED_ROWS = (8188,)
 ALGORITHM = -1
@@ -33,6 +36,7 @@ OWNER_BYTES = 22 * 1024**2
 logger = init_logger(__name__)
 _LOGGED = False
 _LOGGED_4K_ROWS: set[int] = set()
+_LOGGED_IN_PLACE = False
 
 
 def _digest(path: Path) -> str:
@@ -181,28 +185,14 @@ class SegmentProjection(Protocol):
     gguf_tm_q_ld: int
 
 
-def _project(
+def _restored(
     output: torch.Tensor,
     codes: torch.Tensor,
     high: torch.Tensor,
     scales: torch.Tensor,
-    k_ld: int,
-    q_ld: int,
+    four_k: bool,
 ) -> torch.Tensor:
-    global _LOGGED
-    four_k = (
-        dense_tm.WO_A_BATCHED_4K_ENABLED
-        and output.ndim == 3
-        and output.shape[0] in dense_tm.WO_A_BATCHED_4K_ROWS
-    )
-    if four_k:
-        dense_tm.validate_wo_a_4k_geometry(output)
-    elif output.shape != (8188, 2, 4096) or output.dtype != torch.float16:
-        raise ValueError("S4 batched wo_a row count or TP4-rank geometry is not admitted")
-    if not output.is_cuda or (k_ld, q_ld) != (131072, 2048):
-        raise ValueError("S4 batched wo_a requires CUDA and the TP4-rank Q5_K layout")
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("S4 scratch has no CUDA-graph-slot ownership")
+    """The FP16 matrix [4096, 2048] in this stream's own buffers."""
     stream = torch.cuda.current_stream(output.device)
     key = (output.device, int(stream.cuda_stream))
     if key not in _OWNERS:
@@ -227,27 +217,79 @@ def _project(
         for t in (output, codes, high, scales)
     ):
         raise AssertionError("S4 input/source aliases a private scratch owner")
-    if not four_k and not _LOGGED:
-        logger.info("V4.1 S4 prefill wo_a native-batched candidate active")
-        _LOGGED = True
-    restored = None
     if prompt_cache.ENABLED and four_k:
         restored = prompt_cache.wo_a(
             codes, high, scales, owner.weight, owner.stats
         )
-    if restored is None:
-        torch.ops._C.gguf_dense_restore_canonical_sm70_out(
-            owner.weight, owner.stats, codes, high, scales, 1, 4096, 2048
+        if restored is not None:
+            return restored
+    torch.ops._C.gguf_dense_restore_canonical_sm70_out(
+        owner.weight, owner.stats, codes, high, scales, 1, 4096, 2048
+    )
+    torch.ops._C.gguf_affine_dequantize_sm70_out(
+        owner.restored, owner.weight, owner.stats, 5, 32
+    )
+    return owner.restored
+
+
+def _in_place(output: torch.Tensor, weight: torch.Tensor, result: torch.Tensor) -> torch.Tensor:
+    """VLLM_V41_WO_A_PLACE: k3s4.project's mode 1 without its three copies. cuBLAS reads a
+    group's rows between the other's and writes its 1,024 columns where they belong."""
+    global _LOGGED_IN_PLACE
+    rows, groups, _ = output.shape
+    for x, w, out in zip(output.unbind(1), weight.chunk(groups, 1), result.chunk(groups, 1), strict=True):
+        fixed_blas.multiply(x, w, out, fixed_blas.OWN_CHOICE, apart=True)
+    if not _LOGGED_IN_PLACE:
+        logger.info("VLLM_V41_WO_A_PLACE=1 ran, rows=%d", rows)
+        _LOGGED_IN_PLACE = True
+    return result
+
+
+def _project(
+    output: torch.Tensor,
+    codes: torch.Tensor,
+    high: torch.Tensor,
+    scales: torch.Tensor,
+    k_ld: int,
+    q_ld: int,
+) -> torch.Tensor:
+    global _LOGGED
+    four_k = (
+        dense_tm.WO_A_BATCHED_4K_ENABLED
+        and output.ndim == 3
+        and output.shape[0] in dense_tm.WO_A_BATCHED_4K_ROWS
+    )
+    if four_k:
+        dense_tm.validate_wo_a_4k_geometry(output)
+    elif not dense_tm.takes_wo_a_blas(output) and (
+        output.shape != (8188, 2, 4096) or output.dtype != torch.float16
+    ):
+        raise ValueError("S4 batched wo_a row count or TP4-rank geometry is not admitted")
+    if not output.is_cuda or (k_ld, q_ld) != (131072, 2048):
+        raise ValueError("S4 batched wo_a requires CUDA and the TP4-rank Q5_K layout")
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("S4 scratch has no CUDA-graph-slot ownership")
+    if not four_k and not dense_tm.WO_A_BLAS and not _LOGGED:
+        logger.info("V4.1 S4 prefill wo_a native-batched candidate active")
+        _LOGGED = True
+    few = v41_few_rows.form(output.shape[0], 4096, 1024, 2)
+    in_place = few is None and dense_tm.takes_wo_a_place(output)
+    if few is not None or in_place:
+        result = output.new_empty((output.shape[0], 2048))  # before the room: prompt_cache.call_room
+    if unpack16.ENABLED:
+        restored = prompt_cache._scratch(output.device, 4096, 2048)
+        unpack16.unpack(restored, ((codes, high, scales),), 1)
+    else:
+        restored = _restored(output, codes, high, scales, four_k)
+    if few is not None:
+        v41_few_rows.multiply(output.contiguous().view(output.shape[0], 8192), restored, result, few, 2)
+    elif in_place:
+        result = _in_place(output, restored, result)
+    else:
+        result = torch.ops.k3s4.project(
+            output.contiguous(), restored, dense_tm.wo_a_way(output), ALGORITHM
         )
-        torch.ops._C.gguf_affine_dequantize_sm70_out(
-            owner.restored, owner.weight, owner.stats, 5, 32
-        )
-        restored = owner.restored
-    result = torch.ops.k3s4.project(output.contiguous(), restored, 2, ALGORITHM)
-    if result.untyped_storage().data_ptr() in {
-        t.untyped_storage().data_ptr()
-        for t in (owner.weight, owner.stats, owner.restored)
-    }:
+    if result.untyped_storage().data_ptr() == restored.untyped_storage().data_ptr():
         raise AssertionError("S4 live output aliases an owned scratch buffer")
     if four_k and output.shape[0] not in _LOGGED_4K_ROWS:
         logger.info(

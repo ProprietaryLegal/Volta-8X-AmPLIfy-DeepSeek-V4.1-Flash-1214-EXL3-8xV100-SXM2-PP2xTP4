@@ -15,7 +15,7 @@ pipeline-parallel-size: 2
 max-model-len: 524288
 max-num-seqs: 4
 max-num-batched-tokens: 4096
-kv-cache-memory-bytes: 268435456
+kv-cache-memory-bytes: 150994944
 gpu-memory-utilization: 0.96
 no-enforce-eager: true
 compilation-config:
@@ -45,7 +45,7 @@ default-chat-template-kwargs: '{"thinking": true}'
 model-loader-extra-config:
   engram_path: "@MODEL_DIR@/engram.json"
   exl3_8r_packs: "@MODEL_DIR@/experts"
-  exl3_8r_library: "@SITE@/exl3-sm70.so"  # the three other EXL3 libraries lie beside it
+  exl3_8r_library: "@SITE@/exl3-sm70.so"  # the other libraries of the experts lie beside it
 speculative-config:
   method: dspark
   model: @MODEL_DIR@/drafter

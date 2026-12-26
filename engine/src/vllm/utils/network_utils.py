@@ -363,8 +363,5 @@ def zmq_socket_ctx(
             identity=identity,
             router_handover=router_handover,
         )
-    except KeyboardInterrupt:
-        logger.debug("Got Keyboard Interrupt.")
-
     finally:
         ctx.destroy(linger=linger)

@@ -141,7 +141,7 @@ def _nvfp4_qpn2_dequant_kernel(
 
 @functools.cache
 def _groups_per_block(device_index: int) -> int:
-    # Swept with 8 warps at the Qwen3.8-27B TP2 shapes (2026-10-23): on Turing
+    # Swept with 8 warps at the Qwen3.8-27B TP2 shapes: on Turing
     # 64 groups hold 128 values per thread, past Triton's register budget
     # there, and 16 run 2.2x faster (17408 x 5120: 1.090 -> 0.496 ms, 460
     # GB/s); on Volta 64 stays the fastest (34816 x 5120: 1.83 ms vs 2.19 ms

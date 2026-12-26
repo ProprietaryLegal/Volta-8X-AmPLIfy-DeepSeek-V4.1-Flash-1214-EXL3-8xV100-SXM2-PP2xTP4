@@ -82,6 +82,13 @@ class _Mapping:
             )
             _check(status, "cuMemSetAccess")
 
+    def growth(self, needed: int) -> int:
+        """Bytes grow(needed) will map: whole pages, up to the full size."""
+        if needed <= self.mapped:
+            return 0
+        pages = -(-(needed - self.mapped) // self.page)
+        return min(self.mapped + pages * self.page, self.size) - self.mapped
+
     def trim(self, needed: int) -> None:
         """Only after the previous user of these addresses has finished."""
         while self.mapped:
@@ -180,10 +187,10 @@ class SlotPages:
         if tokens <= self.end:
             return
         end = min(self.max_len, tokens + 512)
-        if prompt_cache.ENABLED and prompt_cache.resident() and any(
-            t.needed(end) > t.mapping.mapped for t in self.tables
-        ):
-            prompt_cache.release()
+        if prompt_cache.ENABLED and prompt_cache.resident():
+            growth = sum(t.mapping.growth(t.needed(end)) for t in self.tables)
+            if growth and not prompt_cache.fits(growth):
+                prompt_cache.release()
         for table in self.tables:
             table.grow(end)
         self.end = end

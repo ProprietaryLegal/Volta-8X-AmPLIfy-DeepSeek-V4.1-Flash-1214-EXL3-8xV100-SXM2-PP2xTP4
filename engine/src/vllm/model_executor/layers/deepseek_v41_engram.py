@@ -138,6 +138,13 @@ def _commit_history(candidates, metadata, history, selector):
     tl.store(metadata + 2, 0)
 
 
+def commit_history(candidates: torch.Tensor, metadata: torch.Tensor, history: torch.Tensor, count: torch.Tensor) -> None:
+    """``count`` of the forward's tokens stay: ``history`` becomes what they leave."""
+    if count.numel() != 1 or count.dtype not in (torch.int32, torch.int64) or count.device != history.device:
+        raise ValueError("Engram commit selector must be one device integer")
+    _commit_history[(1,)](candidates, metadata, history, count)
+
+
 class V41EngramHashState(nn.Module):
     """Single-request CUDA history; the runner owns the commit selector."""
 
@@ -259,15 +266,7 @@ class V41EngramHashState(nn.Module):
         return result
 
     def commit(self, accepted_inputs):
-        if (
-            accepted_inputs.numel() != 1
-            or accepted_inputs.dtype not in (torch.int32, torch.int64)
-            or accepted_inputs.device != self.history.device
-        ):
-            raise ValueError("Engram commit selector must be one device integer")
-        _commit_history[(1,)](
-            self.candidates, self.metadata, self.history, accepted_inputs
-        )
+        commit_history(self.candidates, self.metadata, self.history, accepted_inputs)
 
 
 @triton.jit

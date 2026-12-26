@@ -12,7 +12,7 @@ from vllm import _custom_ops  # noqa: F401
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_device_capability(70), reason="SM70 required"
+    not (torch.cuda.is_available() and current_platform.is_device_capability(70)), reason="SM70 required"
 )
 
 

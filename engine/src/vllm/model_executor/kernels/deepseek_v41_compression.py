@@ -110,6 +110,15 @@ def _commit_c2(
     tl.store(metadata + 2, 0)
 
 
+def commit_c2(
+    partial: torch.Tensor, candidates: torch.Tensor, metadata: torch.Tensor, position: torch.Tensor, count: torch.Tensor
+) -> None:
+    """``count`` of the forward's tokens stay: ``partial`` and ``position`` become what they leave."""
+    if count.numel() != 1 or count.dtype not in (torch.int32, torch.int64) or count.device != partial.device:
+        raise ValueError("C2 commit selector must be one CUDA integer")
+    _commit_c2[(1,)](partial, candidates, metadata, position, count, D=512, BLOCK=512)
+
+
 class V41C2State(nn.Module):
     """A ratio-2 source's incomplete group and seven candidate boundaries."""
 
@@ -189,18 +198,4 @@ class V41C2State(nn.Module):
         return result, complete
 
     def commit(self, accepted_inputs):
-        if (
-            accepted_inputs.numel() != 1
-            or accepted_inputs.dtype not in (torch.int32, torch.int64)
-            or accepted_inputs.device != self.partial.device
-        ):
-            raise ValueError("C2 commit selector must be one CUDA integer")
-        _commit_c2[(1,)](
-            self.partial,
-            self.candidates,
-            self.metadata,
-            self.position,
-            accepted_inputs,
-            D=512,
-            BLOCK=512,
-        )
+        commit_c2(self.partial, self.candidates, self.metadata, self.position, accepted_inputs)

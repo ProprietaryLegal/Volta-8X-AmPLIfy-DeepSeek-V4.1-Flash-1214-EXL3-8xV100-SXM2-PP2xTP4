@@ -189,6 +189,21 @@ class DeviceCommunicatorBase:
     ) -> torch.Tensor:
         return self.all_reduce(input_a + input_b)
 
+    def all_gather_into(self, output: torch.Tensor, input_: torch.Tensor) -> None:
+        """Every rank's ``input_``, one behind the other, into ``output``."""
+        # Prefer the existing pynccl communicator: a torch NCCL communicator
+        # costs another ~146 MiB per GPU and is created lazily.
+        pynccl = getattr(self, "pynccl_comm", None)
+        if (
+            _PYNCCL_ALLGATHER
+            and pynccl is not None
+            and not pynccl.disabled
+            and input_.is_contiguous()
+        ):
+            pynccl.all_gather(output, input_)
+        else:
+            dist.all_gather_into_tensor(output, input_, group=self.device_group)
+
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         if dim < 0:
             # Convert negative dim to positive.
@@ -202,18 +217,7 @@ class DeviceCommunicatorBase:
         output_tensor = torch.empty(
             output_size, dtype=input_.dtype, device=input_.device
         )
-        # All-gather. Prefer the existing pynccl communicator: a torch NCCL
-        # communicator costs another ~146 MiB per GPU and is created lazily.
-        pynccl = getattr(self, "pynccl_comm", None)
-        if (
-            _PYNCCL_ALLGATHER
-            and pynccl is not None
-            and not pynccl.disabled
-            and input_.is_contiguous()
-        ):
-            pynccl.all_gather(output_tensor, input_)
-        else:
-            dist.all_gather_into_tensor(output_tensor, input_, group=self.device_group)
+        self.all_gather_into(output_tensor, input_)
         # Reshape
         output_tensor = output_tensor.reshape((self.world_size,) + input_size)
         output_tensor = output_tensor.movedim(0, dim)

@@ -73,6 +73,9 @@ from vllm.v1.core.sched.v41_store import (
     Geometry,
     HostPiece,
     IndexPiece,
+    Mark,
+    MarkSaveOp,
+    MarkUse,
     NoEntry,
     PagePiece,
     Piece,
@@ -116,6 +119,7 @@ FINGERPRINT_EXCLUDED = frozenset(
         "VLLM_V41_PP_HOSTGAP_TIMING",
         "VLLM_V41_KV_PAGES",
         "VLLM_V41_KV_DIRECT_SCRATCH",
+        "VLLM_V41_LOAD_AHEAD",
         "VLLM_V41_STORE_LRU",
         "VLLM_V41_STORE_EMPTY_ROWS",
         "VLLM_V41_STORE_VERIFY4",
@@ -367,36 +371,6 @@ def _dir_sizes(path: str | None) -> dict[str, int] | None:
     }
 
 
-def exl3_files(
-    banks: Path, library: Path, environ: Mapping[str, str] = os.environ
-) -> dict[str, str]:
-    """Bind the store to the bank hashes verified by read_bank on each rank."""
-    files = {
-        f"exl3/{path.name}": file_sha256(path)
-        for path in (banks / "index.json", banks / "exl3_moe_plan.json", library)
-    }
-    for switch, name in (
-        ("VLLM_V41_EXL3_DECODE", "exl3_decode.so"),
-        ("VLLM_V41_EXL3_PREFILL", "exl3_prefill.so"),
-        ("VLLM_V41_EXL3_WINDOWS", "exl3_windows.so"),
-        ("VLLM_V41_SHARED_PREFILL", "v41_shared4k.so"),
-    ):
-        value = environ.get(switch, "0")
-        if value not in ("0", "1"):
-            raise ValueError(f"{switch} must be 0 or 1, got {value!r}")
-        if value == "1":
-            path = library.with_name(name)
-            files[f"exl3/{path.name}"] = file_sha256(path)
-    for layer in range(40):
-        for rank in range(4):
-            stem = f"L{layer:02d}-tp{rank}"
-            digest = (banks / f"{stem}.sha256").read_text().strip()
-            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-                raise ValueError(f"Invalid EXL3 bank digest for {stem}")
-            files[f"exl3/{stem}"] = digest
-    return files
-
-
 def fingerprint_inputs(
     vllm_config, tier_digests: Mapping[str, str], environ: Mapping[str, str] = os.environ
 ) -> dict:
@@ -415,14 +389,6 @@ def fingerprint_inputs(
     for key in ("nvfp4_8r_tally", nvfp4_8r_tiers.TIER_MAP_KEY):
         if extra.get(key):
             files[key] = file_sha256(Path(extra[key]))
-    if extra.get("exl3_8r_packs"):
-        library = Path(extra["exl3_8r_library"])
-        # Shared prefill resolves its library from the engine directory.
-        if environ.get("VLLM_V41_SHARED_PREFILL") == "1" and (
-            library.parent.resolve() != Path(__file__).resolve().parents[4]
-        ):
-            raise ValueError("Shared prefill requires the EXL3 library in the engine root")
-        files.update(exl3_files(Path(extra["exl3_8r_packs"]), library, environ))
     if extra.get("nvfp4_8r_packs"):
         files["nvfp4_8r_packs/manifest.json"] = file_sha256(
             Path(extra["nvfp4_8r_packs"]) / "manifest.json"
@@ -588,6 +554,8 @@ class StoreDirs:
 
 
 def kind_json(kind: EntryKind) -> dict:
+    if isinstance(kind, Mark):
+        return {"mark": True}
     return {"pinned": kind.key} if isinstance(kind, Pinned) else {"conversation": True}
 
 
@@ -665,6 +633,8 @@ class EntryFiles:
 def _kind_of(raw) -> EntryKind:
     if raw == {"conversation": True}:
         return Conversation()
+    if raw == {"mark": True}:
+        return Mark()
     if isinstance(raw, dict) and set(raw) == {"pinned"}:
         return Pinned(parse_pin_key(raw["pinned"]))
     raise ValueError("entry kind")
@@ -1285,14 +1255,14 @@ class SchedulerStore:
                 self.record_set.close()
 
     def lookup(
-        self, tokens: Sequence[int], grain: int, holder: str
+        self, tokens: Sequence[int], grain: int, holder: str, marks: MarkUse | None = None
     ) -> tuple[StoreLookup, RestoreOp | None]:
         """The store's answer for request ``holder`` whose decision is cold
         today; a hit comes with the RestoreOp for its NewRequestData, and its
         chunks are held until ``release(holder)``."""
         self._reap()
         self.index.release(holder)
-        found = self.index.lookup(tokens, grain)
+        found = self.index.lookup(tokens, grain, marks)
         if isinstance(found, (NoEntry, TooShort)):
             return found, None
         assert isinstance(found, Candidate)
@@ -1402,9 +1372,36 @@ class SchedulerStore:
             return op, result
         if isinstance(op, KeptOp):
             return op, result
+        self._queue_entry(op, slot, tokens, request_id, began, began_cpu, index_began,
+                          forget_began, forget_ended)
+        return op, result
+
+    def mark(
+        self, slot: int, tokens: Sequence[int], ring_lo: int,
+        pinned_entries: frozenset[EntryId], request_id: str, forward_start: int,
+    ) -> MarkSaveOp | None:
+        """VLLM_V41_STORE_MARKS: a cold read's chunk edge (StoreIndex.mark);
+        its entry's files go the way of a prompt end's."""
+        began = time.perf_counter()
+        began_cpu = time.thread_time()
+        self._reap()
+        index_began = time.perf_counter()
+        op = self.index.mark(slot, tokens, ring_lo, pinned_entries, forward_start)
+        forget_began = time.perf_counter()
+        self._forget()
+        if op is not None:
+            self._queue_entry(op, slot, tokens, request_id, began, began_cpu, index_began,
+                              forget_began, time.perf_counter())
+        return op
+
+    def _queue_entry(
+        self, op: SaveOp, slot: int, tokens: Sequence[int], request_id: str, began: float,
+        began_cpu: float, index_began: float, forget_began: float, forget_ended: float,
+    ) -> None:
+        """A new entry's files to the writer, and the save's timing line."""
         record = self.index.entries[op.entry]
         dump_ms = "none"
-        if self.dump is not None:
+        if self.dump is not None and not isinstance(op, MarkSaveOp):
             from vllm.models.deepseek_v41.store_dump import DumpKind
 
             dump_began = time.perf_counter()
@@ -1432,7 +1429,6 @@ class SchedulerStore:
             (ended_cpu - began_cpu) * 1e3, (forget_began - index_began) * 1e3,
             (forget_ended - forget_began) * 1e3, (ended - submit_began) * 1e3,
         )
-        return op, result
 
     def drop_pin(self, key: PinKey) -> EntryId | None:
         self._reap()

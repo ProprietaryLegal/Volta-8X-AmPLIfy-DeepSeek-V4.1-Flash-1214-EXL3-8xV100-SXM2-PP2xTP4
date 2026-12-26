@@ -3,7 +3,7 @@
 //
 // Six-token specialization of the v41idx3 guarded tensor-core scorer.
 // See lib/v41idx3/v41idx3.cu for the guard proof, fragment layout and counters.
-// Derived from kit 23 score6.cu. The short path keeps its 64-key tile.
+// Derived from the earlier build's score6.cu. The short path keeps its 64-key tile.
 // The long path assigns one warp to 32 keys of all six tokens. It uses
 // the same guard, MMA sequence and FP16 term boundaries. Each warp sends
 // one copy of its partials to the owner of its 128-key stripe.

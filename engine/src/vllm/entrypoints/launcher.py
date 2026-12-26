@@ -68,6 +68,9 @@ async def serve_http(
     if h11_max_header_count is None:
         h11_max_header_count = H11_MAX_HEADER_COUNT_DEFAULT
 
+    # At a stop only: uvicorn refuses new connections at once and waits this long for the open ones. Without a limit a
+    # chat whose engine had gone kept the web server for ever.
+    uvicorn_kwargs.setdefault("timeout_graceful_shutdown", 10)
     config = uvicorn.Config(app, **uvicorn_kwargs)
     # Set header limits
     config.h11_max_incomplete_event_size = h11_max_incomplete_event_size
@@ -75,6 +78,7 @@ async def serve_http(
     config.load()
     server = uvicorn.Server(config)
     app.state.server = server
+    engine: EngineClient = app.state.engine_client  # app.state is gone when the server ends
 
     loop = asyncio.get_running_loop()
 
@@ -100,6 +104,9 @@ async def serve_http(
     async def dummy_shutdown() -> None:
         pass
 
+    async def engine_died() -> None:
+        raise SystemExit("The engine ended by an error (above), and the server with it.")
+
     loop.add_signal_handler(signal.SIGINT, signal_handler)
     loop.add_signal_handler(signal.SIGTERM, signal_handler)
 
@@ -123,6 +130,8 @@ async def serve_http(
 
     try:
         await server_task
+        if engine.errored and not shutdown_event.is_set():
+            return engine_died()
         return dummy_shutdown()
     except asyncio.CancelledError:
         port = uvicorn_kwargs["port"]

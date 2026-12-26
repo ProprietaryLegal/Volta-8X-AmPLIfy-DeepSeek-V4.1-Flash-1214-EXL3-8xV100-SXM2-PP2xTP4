@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
 from collections.abc import Callable, Generator
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, cast
 
 import gguf
@@ -126,6 +127,7 @@ class GGUFModelLoader(BaseModelLoader):
             nvfp4_8r_native,
             nvfp4_8r_tiers,
         )
+        from vllm.model_executor.layers.fused_moe.experts.pack_ahead import PackAhead
         from vllm.model_executor.layers.fused_moe.layer import FusedMoE
         from vllm.model_executor.layers.quantization.gguf_moe import (
             GGUFNativeMoEMethod,
@@ -165,19 +167,30 @@ class GGUFModelLoader(BaseModelLoader):
             record_two_tier_digest(plan),  # VLLM_V41_STORE fingerprint
         )
         cold_total = 0
-        for layer_id, module in sorted(layers.items()):
-            hot, cold = plan.residency[layer_id]
-            module.quant_method.native_moe = nvfp4_8r_native.build_layer(
-                cfg,
-                layer_id,
-                module.tp_rank,
-                nvfp4_8r_native.two_tier_array(hot, cold),
-                None,
-                device,
-                max_tokens=6,
-                stage_prefill=None,
-            )
-            cold_total += len(cold)
+        reader = nullcontext()
+        if envs.VLLM_V41_LOAD_AHEAD:
+            if cfg.packed is None:
+                raise ValueError("VLLM_V41_LOAD_AHEAD=1 requires the packed576 expert files (VLLM_V41_EXPERT_PACKED576=1)")
+            reader = PackAhead(cfg.packed, sorted(layers), next(iter(layers.values())).tp_rank)
+        with reader as ahead:
+            for layer_id, module in sorted(layers.items()):
+                hot, cold = plan.residency[layer_id]
+                module.quant_method.native_moe = nvfp4_8r_native.build_layer(
+                    cfg,
+                    layer_id,
+                    module.tp_rank,
+                    nvfp4_8r_native.two_tier_array(hot, cold),
+                    None,
+                    device,
+                    max_tokens=6,
+                    stage_prefill=None,
+                    ahead=ahead,
+                )
+                cold_total += len(cold)
+                if envs.VLLM_V41_LOAD_AHEAD:
+                    # Else the next layer's sets are cut out of this layer's upload buffers, and what is left of each
+                    # buffer stays on the card for good: about 430 MiB a card (by a model of the allocator).
+                    torch.cuda.empty_cache()
         torch.cuda.synchronize(device)
         logger.info(
             "nvfp4_8r: TP rank %d layers %d-%d free %.2f GiB reserve %.2f GiB "
@@ -781,14 +794,15 @@ class GGUFModelLoader(BaseModelLoader):
         self._gguf_tp_size = vllm_config.parallel_config.tensor_parallel_size
         if self.exl3_8r is not None and (
             model_config.hf_text_config.model_type != "deepseek_v41_text"
-            or vllm_config.parallel_config.pipeline_parallel_size != 2
+            or vllm_config.parallel_config.pipeline_parallel_size not in (2, 3)
             or self._gguf_tp_size != 4
             or model_config.dtype != torch.float16
             or os.environ.get("VLLM_V41_STORE", "0") != "0"
             or os.environ.get("VLLM_V41_MULTI_ROWS", "0") != "0"
         ):
             raise ValueError(
-                "EXL3 requires FP16 V4.1 PP2 x TP4, store and multi-rows off"
+                "EXL3 requires FP16 V4.1, two or three stages of TP4, "
+                "store and multi-rows off"
             )
         local_model_path = self._prepare_weights(model_config)
         gguf_weights_map = self._get_gguf_weights_map(model_config)
@@ -978,7 +992,21 @@ class GGUFModelLoader(BaseModelLoader):
                     attach,
                 )
 
-                attach(weight_model, target_device, self.exl3_8r)
+                stage = weight_model.model.stage
+                uploader = attach(
+                    weight_model,
+                    target_device,
+                    self.exl3_8r,
+                    range(stage.first, stage.stop),
+                )
+                if weight_model.model.prompt_replicas:
+                    from vllm.models.deepseek_v41 import prompt_tail_weights
+
+                    prompt_tail_weights.attach(
+                        weight_model.model.prompt_replicas,
+                        weight_model.model.layers[20],
+                        uploader,
+                    )
             if self.nvfp4_8r is not None:
                 # The route group of production's prefill (gguf_shared_storage).
                 self._attach_nvfp4_8r(

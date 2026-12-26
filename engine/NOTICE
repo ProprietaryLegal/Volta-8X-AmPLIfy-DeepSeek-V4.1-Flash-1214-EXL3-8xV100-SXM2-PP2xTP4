@@ -30,7 +30,8 @@ vllm-gguf-plugin (csrc/libtorch_stable/quantization/gguf_upstream)
   Apache-2.0: csrc/libtorch_stable/quantization/gguf_upstream/LICENSE.plugin
 Marlin (csrc/quantization/marlin, csrc/moe/marlin_moe_wna16)
   Copyright (C) Marlin.2024 Elias Frantar. Apache-2.0
-SGLang and SGLang-V100 (csrc/cpu/sgl-kernels, parts of csrc/custom_all_reduce.cuh and csrc/libtorch_stable)
+SGLang and SGLang-V100 (csrc/cpu/sgl-kernels, parts of csrc/custom_all_reduce.cuh, csrc/libtorch_stable,
+  csrc/sm70_turbomind/ops/fp8_qpn8_sm70.cu and vllm/model_executor/models/dflash_sm70.py)
   Copyright 2023-2025 SGLang Team. Apache-2.0: LICENSES/LICENSE.sglang
 Mamba (csrc/libtorch_stable/mamba)
   Copyright 2023 Tri Dao, Albert Gu. Apache-2.0: LICENSES/LICENSE.mamba
@@ -48,6 +49,8 @@ TensorFold (the expert top-p rule in vllm/models/deepseek_v41/expert_topp.py is 
   Copyright 2026 TensorFold contributors; Copyright 2026 Jay Leaton.
   Apache-2.0 and MIT: LICENSES/LICENSE.tensorfold, LICENSES/LICENSE.tensorfold-MIT, LICENSES/NOTICE.tensorfold,
   LICENSES/NOTICE.tensorfold-spark
+SGLang pull request 58929, as carried by https://github.com/ashhart/TensorFold at bff83f21cb: the list of experts in
+  vllm/models/deepseek_v41/non_bos_guard.py. Copyright 2023-2025 SGLang Team. Apache-2.0: LICENSES/LICENSE.sglang
 deepseek-v4.1-v100 (https://github.com/philbert440/deepseek-v4.1-v100): the prefill attention kernel that
   vllm/models/deepseek_v41/prefill_fused_attn.py loads, changed (kernels/sparse_prefill). Apache-2.0
 
@@ -60,8 +63,7 @@ Fetched by the build, not contained here: Triton v3.5.1 (`triton_kernels`; MIT: 
 CUTLASS v4.4.2, and FlashAttention-V100 commit c2eda5e6115b98c3ba4bfd181570668742eece22. A binary built from
 this source contains parts of them, so their licence texts must travel with it.
 
-Ideas used without copying code: the lifetime of the prefill scratch buffer (lxe/dsx, MIT: LICENSES/LICENSE.dsx);
-the product rule of the draft cut in vllm/v1/worker/gpu/spec_decode/dspark/cut.py (Baseten, deepseek-ultrafast).
+Idea used without copying code: the lifetime of the prefill scratch buffer (lxe/dsx, MIT: LICENSES/LICENSE.dsx).
 vllm/models/deepseek_v41/engram_gather.py is adapted from a proposal by squibloads in 1Cat-vLLM issue #1342.
 
 vllm/multimodal/evs.py and vllm/model_executor/models/radio.py carry, below vLLM's Apache-2.0 line, an older

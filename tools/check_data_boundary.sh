@@ -27,6 +27,7 @@ while IFS=$'\t' read -r size f; do
   case "$f" in
     *.safetensors|*.bin|*.gguf|*.pt|*.pth|*.whl|*.tar|*.tar.gz|*.tgz|*.zip|*.so|*.npy) flag "$f" "weight/binary/archive extension" ;;
     engine/src/tools/sm70/flash_v100_trace_cases.jsonl) ;;  # upstream's list of test switches, no text
+    engine/src/vllm/triton_utils/v41_forms_seed.jsonl) ;;  # argument forms of our Triton programs, no text
     *.jsonl) flag "$f" "jsonl corpus or generated text" ;;
     generations/*|captures/*|private/*|data/*|logs/*|*/generations/*|*/captures/*|*/private/*) flag "$f" "private directory" ;;
   esac

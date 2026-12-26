@@ -36,6 +36,12 @@ class CompilationTimes(NamedTuple):
     encoder: float
 
 
+class AfterTheStep(RuntimeError):
+    """An error found when every launch of a step has been made. The engine
+    ends as after any other, but the worker is whole: until then it can take
+    the steps already sent."""
+
+
 class WorkerBase:
     """Worker interface that allows vLLM to cleanly separate implementations for
     different hardware. Also abstracts control plane communication, e.g., to
@@ -110,6 +116,9 @@ class WorkerBase:
     def check_health(self) -> None:
         """Basic health check (override for device-specific checks)."""
         return
+
+    def finish(self) -> None:
+        """The server stops, no step comes any more. Returns when this worker's card has ended all it was given."""
 
     def init_device(self) -> None:
         """Initialize device state, such as loading the model or other on-device

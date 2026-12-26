@@ -29,6 +29,7 @@ from vllm.distributed.parallel_state import (
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.offloader.base import get_offloader
+from vllm.models.deepseek_v41.early_rows import Departed
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -510,6 +511,12 @@ def _qsa_dense_short_context_budget(vllm_config: VllmConfig) -> int | None:
 class ModelCudaGraphManager(CudaGraphManager):
     """CudaGraphManager with model-specific capture and hidden state management."""
 
+    # VLLM_V41_GRAPH_OUTPUT: what a whole round's graph wrote itself. Its places are
+    # kept out of every later capture in the pool for as long as this holds them,
+    # and written again by the next replay of the same graph alone.
+    own_outputs: "dict[BatchExecutionDescriptor, Any] | None" = None
+    whole_round: int = 0
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -523,6 +530,14 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.aux_hidden_states: list[torch.Tensor] = []
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
+        if envs.VLLM_V41_GRAPH_OUTPUT:
+            if vllm_config.speculative_config is None:
+                raise ValueError("VLLM_V41_GRAPH_OUTPUT=1 is about rounds of drafted tokens; none are drafted")
+            if not (self.is_first_pp_rank or self.is_last_pp_rank):
+                # Its residual is changed in the buffer the next hand-off arrives in.
+                raise ValueError("VLLM_V41_GRAPH_OUTPUT=1 has no road for a stage between two others")
+            self.own_outputs = {}
+            self.whole_round = 1 + vllm_config.speculative_config.num_speculative_tokens
         self._long_attention_graphs: dict[
             BatchExecutionDescriptor, BatchExecutionDescriptor
         ] = {}
@@ -810,6 +825,13 @@ class ModelCudaGraphManager(CudaGraphManager):
                     # No need to keep track of the hidden states.
                     return None
 
+                if isinstance(model_output, Departed) and not torch.cuda.is_current_stream_capturing():
+                    return None  # VLLM_V41_PP_EARLY6: the forward sent its rows itself
+
+                if num_tokens == self.whole_round and torch.cuda.is_current_stream_capturing():
+                    self._keep_output(desc, model_output)
+                    return None
+
                 if self.is_last_pp_rank:
                     # Last PP rank (common case).
                     if self.use_aux_hidden_state_outputs:
@@ -841,11 +863,43 @@ class ModelCudaGraphManager(CudaGraphManager):
 
         return super().capture(create_forward_fn, progress_bar_desc)
 
+    def _keep_output(self, desc: BatchExecutionDescriptor, output: Any) -> None:
+        """VLLM_V41_GRAPH_OUTPUT: no copy behind the last layer."""
+        assert self.own_outputs is not None and desc not in self.own_outputs
+        if not self.is_last_pp_rank:
+            tensors = list(output.tensors.values())
+        elif self.use_aux_hidden_state_outputs:
+            hidden_states, aux_hidden_states = output
+            tensors = [hidden_states, *aux_hidden_states]
+            output = hidden_states, list(aux_hidden_states)
+        else:
+            tensors = [output]
+        for tensor in tensors:
+            if len(tensor) != desc.num_tokens or not tensor.is_contiguous():
+                raise RuntimeError(
+                    f"VLLM_V41_GRAPH_OUTPUT: a graph of {desc.num_tokens} rows gave "
+                    f"{tuple(tensor.shape)}, contiguous {tensor.is_contiguous()}"
+                )
+        self.own_outputs[desc] = output
+        logger.info_once(
+            "VLLM_V41_GRAPH_OUTPUT=1 active: a graph of %d rows hands on its own %d "
+            "outputs, %d KiB a graph, without copies",
+            desc.num_tokens,
+            len(tensors),
+            sum(t.numel() * t.element_size() for t in tensors) >> 10,
+            scope="process",
+        )
+
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         """Replay a captured FULL cudagraph and return hidden states."""
+        own = self.own_outputs.get(desc) if self.own_outputs else None
+        if isinstance(own, Departed):
+            own.again()
         super().run_fullgraph(desc)
+        if own is not None:
+            return own
         if not self.is_last_pp_rank:
             assert self.intermediate_tensors is not None
             return self.intermediate_tensors[: desc.num_tokens]

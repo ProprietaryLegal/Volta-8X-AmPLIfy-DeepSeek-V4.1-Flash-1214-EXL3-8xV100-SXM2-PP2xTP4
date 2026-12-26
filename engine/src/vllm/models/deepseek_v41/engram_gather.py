@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Bound Engram's gather materializations without changing its full-row GEMM.
 
-Adapted from squibloads, 1CatAI/1Cat-vLLM issue #1342 (2026-11-02),
+Adapted from squibloads, 1CatAI/1Cat-vLLM issue #1342,
 model.py:210 at the issue's cited main 4d57473db. The gather copies bits and
 the gate has independent row programs. Explicitly release each projection
 before the next gather: assignment alone keeps the prior block live while

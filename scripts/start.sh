@@ -5,7 +5,7 @@ source "$(dirname "$0")/common.sh"
 need_commands curl ss setsid nvidia-smi
 run=$BUILD_DIR/run pidfile=$BUILD_DIR/run/server.pid log=$BUILD_DIR/run/server.log
 [ -e "$VENV/.engine" ] && [ -e "$BUILD_DIR/kernels/source" ] || die "the engine is not built; run scripts/build.sh first"
-[ -f "$MODEL_DIR/complete" ] || die "there is no converted model in $MODEL_DIR; run scripts/weights.sh and scripts/convert.sh first"
+model_done || die "the model of this version is not complete in $MODEL_DIR; run scripts/model.sh first"
 [[ $PORT =~ ^[0-9]+$ ]] || die "config/settings.env: PORT must be a number, it is $PORT"
 text=$(cat "$ROOT/config/serve.yaml.in")
 for name in MODEL_DIR SITE SERVED_MODEL_NAME HOST PORT; do text=${text//"@$name@"/"${!name}"}; done
@@ -25,7 +25,7 @@ answers() {  # wait until process $pid answers
   waited=$((SECONDS - from))
 }
 # What the server is made of. A running one is the right one only if all of this is still the same.
-made_of=$(printf '%s\n' "$text" "CARDS=$CARDS" "CARD_LIMIT_MIB=$CARD_LIMIT_MIB"; cat "$ROOT/config/engine.env" "$VENV/.engine" "$BUILD_DIR/kernels/source")
+made_of=$(printf '%s\n' "$text" "CARDS=$CARDS" "CARD_LIMIT_MIB=$CARD_LIMIT_MIB" "$(model_is)"; cat "$ROOT/config/engine.env" "$VENV/.engine" "$BUILD_DIR/kernels/source")
 if pid=$(server); then
   [ "$made_of" = "$(cat "$run/made-of" 2> /dev/null)" ] || die "the server (process $pid) was started with other settings, or before the last build; end it first: scripts/stop.sh"
   say "the server was started before, process $pid, log $log"; answers
@@ -45,7 +45,9 @@ cd "$run"  # Python looks for vllm in the current folder first, and engine/src h
 setsid bash "$ROOT/scripts/engine_env.sh" "$PY" -m vllm.entrypoints.openai.api_server --config "$run/serve.yaml" > "$log" 2>&1 < /dev/null &
 pid=$!; echo "$pid" > "$pidfile"
 say "cards $cards, process $pid, log $log"
-say "loading; the first start reads 200 GB from the drive. Ctrl-C ends the server again"
+# The experts' files from the drive into memory, six at a time, ahead of the eight processes. It says one line, stops no start and ends with this script.
+EXL3_BANKS=$MODEL_DIR/experts nice -n 10 bash "$ROOT/scripts/engine_env.sh" "$PY" -I "$ROOT/scripts/read_ahead.py" $$ < /dev/null &
+say "loading. The first start reads about 240 GB from the drive: some minutes on a fast NVMe, 20 minutes at 200 MB/s; later ones take what is still in memory. Ctrl-C ends the server again"
 trap 'trap - INT; echo; bash "$ROOT/scripts/stop.sh"; exit 130' INT
 answers
 say "ready after $waited s: http://$HOST:$PORT/v1, model $SERVED_MODEL_NAME. Try it: scripts/smoke.sh"

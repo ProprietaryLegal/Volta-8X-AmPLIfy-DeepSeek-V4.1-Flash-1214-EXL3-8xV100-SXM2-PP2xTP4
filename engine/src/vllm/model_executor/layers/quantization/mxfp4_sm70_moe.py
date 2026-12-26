@@ -15,6 +15,7 @@ from typing import Final
 import torch
 from torch.nn import Parameter
 
+import vllm.envs as envs
 from vllm._sm70.policy import NativeBindings
 from vllm.config.sm70_moe import Sm70MxFp4MoEConfig, capture_mxfp4_moe_config
 from vllm.logger import init_logger
@@ -45,7 +46,7 @@ from vllm.model_executor.layers.quantization.sm70_turbomind import (
     is_exact_sm70_cuda,
     unpack_mxfp4_weight,
 )
-from vllm.models.deepseek_v41 import multi_rows
+from vllm.models.deepseek_v41 import draft_chain, multi_rows
 from vllm.model_executor.layers.quantization.utils.sm70_layer_workspaces import (
     LayerWorkspaceView,
 )
@@ -536,6 +537,16 @@ class Mxfp4SM70MoEMethod(Mxfp4MoEMethod):
             w2_weight_scale=layer.w2_weight_scale,
         )
 
+        if envs.VLLM_V41_DRAFT_CHAIN and draft_chain.is_draft_layer(layer):
+            # The drafter's own kernels read these experts in their order; the
+            # generic path below is not built, and `apply` refuses the layer.
+            draft_chain.pack_layer_experts(layer)
+            for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+                delattr(layer, name)
+            torch.accelerator.empty_cache()
+            layer.sm70_mxfp4_hidden_size = hidden_size
+            return
+
         # post-load processing runs after every layer of the stage is
         # resident, so each projection's checkpoint copy is released as soon
         # as its TurboMind stack exists.
@@ -726,6 +737,8 @@ class Mxfp4SM70MoEMethod(Mxfp4MoEMethod):
         if num_tokens == 0:
             return x.new_empty((0, layer.sm70_mxfp4_hidden_size))
         if (layer.global_num_experts, layer.top_k, x.shape[1]) == (128, 3, 5120):
+            if envs.VLLM_V41_DRAFT_CHAIN:
+                raise RuntimeError("V4.1 draft experts are packed for the draft chain only")
             return self._apply_v41_draft(layer, x, topk_weights, topk_ids)
         buffers = self._get_buffers(layer, num_tokens)
         output = buffers["output"]

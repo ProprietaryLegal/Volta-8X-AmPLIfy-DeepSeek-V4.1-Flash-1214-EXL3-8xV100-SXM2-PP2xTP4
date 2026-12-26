@@ -10,7 +10,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import decode, prefill
+from . import decode, held, prefill
+from .stretch import Stretch, put
 from .pack import INTER, LOCAL, Bank, H
 
 
@@ -36,8 +37,34 @@ def subset(bank: Bank, ids: list[int]) -> Bank:
     return {**bank, "off": off, "local": local, "tr": np.concatenate(pieces)}
 
 
+def check(
+    x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, device: torch.device
+) -> None:
+    rows = x.shape[0]
+    if not 1 <= rows <= 4096 or device.index != torch.cuda.current_device():
+        raise ValueError(
+            f"EXL3 expects 1..4096 rows on current device {device}, got {rows}"
+        )
+    for t, dtype, n in (
+        (x, torch.float16, H),
+        (ids, torch.int32, 6),
+        (weights, torch.float32, 6),
+    ):
+        if (
+            t.device != device
+            or t.shape != (rows, n)
+            or t.dtype != dtype
+            or not t.is_contiguous()
+            or t.data_ptr() % (8 if n == H else 4)
+        ):
+            raise ValueError(f"EXL3 expected aligned {dtype} [{rows},{n}] on {device}")
+
+
 class Workspace:
-    def __init__(self, library: Path, device: torch.device, capacity: int) -> None:
+    def __init__(
+        self, library: Path, device: torch.device, capacity: int, front: int = 0
+    ) -> None:
+        """``front``: bytes of the caller's right in front of the scratch, in one block with it."""
         if device.type != "cuda" or device.index != torch.cuda.current_device():
             raise ValueError(f"EXL3 needs current CUDA device, got {device}")
         self.capacity = capacity
@@ -50,7 +77,9 @@ class Workspace:
         size = int(self.lib.exl3_scratch(capacity))
         if not size or size != 1048576 + capacity * 6 * (4 * H + 10 * INTER):
             raise RuntimeError(f"wrong EXL3 workspace size {size} for {capacity}")
-        self.scratch = torch.empty(size, device=device, dtype=torch.uint8)
+        self.block = torch.empty(front + size, device=device, dtype=torch.uint8)
+        self.scratch = self.block[front:]
+        decode.prepare(self.lib)
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +98,7 @@ class Experts:
         return cls.upload(Workspace(library, device, capacity), bank)
 
     @classmethod
-    def upload(cls, workspace: Workspace, bank: Bank) -> Experts:
+    def upload(cls, workspace: Workspace, bank: Bank, room: Stretch | None = None) -> Experts:
         specs = {
             "tr": (bank["tr"].shape, "int16"),
             "scales": ((3, LOCAL, H + INTER), "float16"),
@@ -89,46 +118,44 @@ class Experts:
             raise ValueError("trellis offset outside allocation")
         if bank["local"].min() < -1 or bank["local"].max() >= LOCAL:
             raise ValueError("route map outside local bank")
-        return cls(
+        if held.on():
+            bank = held.cut(bank)
+        made = cls(
             workspace,
             **{
-                name: torch.from_numpy(bank[name]).to(workspace.device)
+                name: put(torch.from_numpy(bank[name]), workspace.device, room)
                 for name in specs
             },
         )
+        # A library that cannot take the number of places stops the load, not the first prompt.
+        for library in made._libraries():
+            held.entry(library, "exl3_run", made.scales)
+        return made
+
+    def _libraries(self) -> list[ctypes.CDLL]:
+        """Of rounds, short turns and prompts."""
+        lib = self.workspace.lib
+        return [decode.select(lib, 6), lib, *([prefill._library(lib)] if prefill.ENABLED else [])]
+
+    @property
+    def nbytes(self) -> int:
+        return sum(t.nbytes for t in (self.tr, self.scales, self.off, self.bits, self.local))
 
     @property
     def scratch(self) -> torch.Tensor:
         return self.workspace.scratch
 
     def forward(
-        self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor
+        self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, capacity: int | None = None
     ) -> torch.Tensor:
-        rows = x.shape[0]
-        device = self.workspace.device
-        if not 1 <= rows <= 4096 or device.index != torch.cuda.current_device():
-            raise ValueError(
-                f"EXL3 expects 1..4096 rows on current device {device}, got {rows}"
-            )
-        for t, dtype, n in (
-            (x, torch.float16, H),
-            (ids, torch.int32, 6),
-            (weights, torch.float32, 6),
-        ):
-            if (
-                t.device != device
-                or t.shape != (rows, n)
-                or t.dtype != dtype
-                or not t.is_contiguous()
-                or t.data_ptr() % (8 if n == H else 4)
-            ):
-                raise ValueError(
-                    f"EXL3 expected aligned {dtype} [{rows},{n}] on {device}"
-                )
+        """``capacity``: a share of the scratch, for up to four times as many rows; without it all of it."""
+        capacity = capacity or self.workspace.capacity
+        check(x, ids, weights, self.workspace.device)
+        rows, device = x.shape[0], self.workspace.device
         if prefill.ENABLED and rows >= prefill.MIN_ROWS:
-            return prefill.forward(self, x, ids, weights)
+            return prefill.forward(self, x, ids, weights, capacity)
         out = torch.empty_like(x)
-        error = decode.select(self.workspace.lib, rows).exl3_run(
+        error = held.entry(decode.select(self.workspace.lib, rows), "exl3_run", self.scales)(
             torch.cuda.current_stream(device).cuda_stream,
             self.tr.data_ptr(),
             self.scales.data_ptr(),
@@ -140,7 +167,7 @@ class Experts:
             weights.data_ptr(),
             out.data_ptr(),
             self.scratch.data_ptr(),
-            self.workspace.capacity,
+            capacity,
             rows,
         )
         if error:

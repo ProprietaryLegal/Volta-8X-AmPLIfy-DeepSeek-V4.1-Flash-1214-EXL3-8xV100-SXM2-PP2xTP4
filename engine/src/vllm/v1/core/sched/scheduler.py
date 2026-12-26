@@ -29,6 +29,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsManager,
 )
+from vllm.models.deepseek_v41 import read_half
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.platforms import current_platform
@@ -39,6 +40,8 @@ from vllm.v1.core.encoder_cache_manager import (
 )
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+from vllm.v1 import v41_shadow as shadow
+from vllm.v1.core.sched import v41_read_slices as read_slices
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.mixed_prefill import MixedPrefillBudget
 from vllm.v1.core.sched.output import (
@@ -64,6 +67,9 @@ from vllm.v1.core.sched.v41_multi_seq import (
     prefill_policy,
     store_requested,
 )
+from vllm.v1.core.sched.v41_store import SaveOp
+from vllm.v1.core.sched.v41_twice import KNOB as TWICE_KNOB
+from vllm.v1.core.sched.v41_twice import ThinkTwice
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
@@ -73,6 +79,7 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.ddtree_payload import DDTreeDraftPayload
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.token_i32 import TokenRow, as_i32
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
@@ -94,6 +101,10 @@ class Scheduler(SchedulerInterface):
     _pp_keep_batch_kept_logged: bool = False
     # VLLM_V41_MULTI_SEQ (set in __init__ when the knob is on for V4.1).
     v41_multi_seq: V41SchedulerMultiSeq | None = None
+    # VLLM_V41_TWICE (set in _v41_init_multi_seq with an add-on loaded).
+    v41_twice: ThinkTwice | None = None
+    # VLLM_V41_SHADOW (set in _v41_init_multi_seq).
+    v41_shadow: shadow.Book | None = None
 
     def __init__(
         self,
@@ -334,8 +345,26 @@ class Scheduler(SchedulerInterface):
                 "path runs.",
                 pp_keep_batch_reason,
             )
+        # VLLM_V41_READ_SLICES (None: off): the order of steps, the entry
+        # outputs of the chunks in the lanes by number, the chunk that left the
+        # last board in the latest step, and the ended requests whose chunk is
+        # still in a lane.
+        self._v41_slices: read_slices.ReadSlices | None = None
+        self._v41_entered: dict[int, SchedulerOutput] = {}
+        self._v41_writes: dict[int, frozenset[int]] = {}  # and the blocks each of them fills
+        self._v41_left: read_slices.Cut | None = None
+        self._v41_held: dict[str, Request] = {}
+        self._v41_clock = time.monotonic
+        # VLLM_V41_COMPANY_FILE: what it said last (None: never read).
+        self.v41_company: read_slices.Company | None = None
         if multi_seq_requested():
             self._v41_init_multi_seq(vllm_config)
+        elif envs.VLLM_V41_READ_SLICES != "0":
+            raise ValueError(f"{read_slices.KNOB} needs VLLM_V41_MULTI_SEQ=1")
+        if envs.VLLM_V41_TWICE and self.v41_twice is None:
+            raise ValueError(f"{TWICE_KNOB} needs VLLM_V41_MULTI_SEQ=1 to be active")
+        if envs.VLLM_V41_SHADOW and self.v41_shadow is None:
+            raise ValueError(f"{shadow.KNOB}=1 needs VLLM_V41_MULTI_SEQ=1 to be active")
         self.current_step = 0
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
@@ -730,6 +759,8 @@ class Scheduler(SchedulerInterface):
 
         if self.v41_multi_seq is not None:
             token_budget = self._v41_begin_step(token_budget)
+        # Over the usual budget only for several chunks of one read at once (VLLM_V41_READ_HALF).
+        most_tokens = max(self.max_num_scheduled_tokens, token_budget)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -918,6 +949,12 @@ class Scheduler(SchedulerInterface):
                         break
 
                     # The request cannot be scheduled.
+                    slices = self._v41_slices
+                    if slices is not None and slices.enabled and slices.under_way:
+                        # No chat is set back while a chunk is in a lane or an
+                        # answer is out: the step waits until both are done.
+                        slices.drain()
+                        break
                     # Preempt the lowest-priority request.
                     if self.policy == SchedulingPolicy.PRIORITY:
                         preempted_req = max(
@@ -1191,6 +1228,10 @@ class Scheduler(SchedulerInterface):
 
                     num_new_tokens = min(num_new_tokens, token_budget)
                     assert num_new_tokens > 0
+                    if token_budget > self.max_num_scheduled_tokens:
+                        num_new_tokens = self._v41_first_rows(
+                            request, num_computed_tokens, new_computed_blocks, num_new_tokens
+                        )
                     num_new_tokens = self._balanced_prefill_chunk(
                         request, num_computed_tokens, num_new_tokens
                     )
@@ -1199,6 +1240,10 @@ class Scheduler(SchedulerInterface):
                         num_new_tokens = self.v41_multi_seq.prompt_chunk_rows(
                             request, num_computed_tokens, num_new_tokens, admission=True
                         )
+                        if self.v41_multi_seq.hold_small(
+                            num_new_tokens, self._v41_unwritten(new_computed_blocks)
+                        ):
+                            break
                     prefill_remaining[request.request_id] = max(
                         0,
                         max(request.num_prompt_tokens, request.num_tokens - 1)
@@ -1365,7 +1410,7 @@ class Scheduler(SchedulerInterface):
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
-        assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
+        assert total_num_scheduled_tokens <= most_tokens
 
         assert token_budget >= 0
         assert len(self.running) <= self.max_num_running_reqs
@@ -1393,7 +1438,9 @@ class Scheduler(SchedulerInterface):
             new_reqs_data = [
                 NewRequestData.from_request(
                     req,
-                    req_to_new_blocks[req.request_id].get_block_ids(),
+                    req_to_new_blocks[req.request_id].get_block_arrays()
+                    if envs.VLLM_V41_BLOCKS_I32
+                    else req_to_new_blocks[req.request_id].get_block_ids(),
                     req._all_token_ids,
                 )
                 for req in scheduled_new_reqs
@@ -1482,6 +1529,14 @@ class Scheduler(SchedulerInterface):
             scheduler_output.v41_concurrent = len(self.running) > 1
             if self.v41_multi_seq.slots.store is not None:
                 scheduler_output.v41_store_ops = self.v41_multi_seq.slots.take_store_ops()
+            if self._v41_slices is not None:
+                self._v41_seal(scheduler_output)
+        if self.v41_twice is not None:
+            scheduler_output.v41_twice = self.v41_twice.step(
+                self.requests, num_scheduled_tokens
+            )
+        if self.v41_shadow is not None:
+            self._v41_look(self.v41_shadow, scheduler_output)
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -1503,7 +1558,137 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        if self._v41_left is not None and self._v41_left.ends_prompt:
+            # The chunk that left the last board in this step is sampled in it:
+            # the distance to the chat's first round counts from here.
+            ended = self.requests[self._v41_left.chat]
+            ended.next_decode_eligible_step = self.current_step + self.pp_size
         return scheduler_output
+
+    def _v41_look(self, book: shadow.Book, out: SchedulerOutput) -> None:
+        """VLLM_V41_SHADOW (vllm/v1/v41_shadow.py): what the workers hear in this
+        step. Called before the step's rows are counted as computed."""
+        for req_id in out.finished_req_ids | (out.preempted_req_ids or set()):
+            book.gone(req_id)
+        for new in out.scheduled_new_reqs:
+            assert new.prefill_token_ids is not None
+            book.admitted(new.req_id, len(new.prefill_token_ids))
+        if not out.num_scheduled_tokens:
+            out.v41_shadow = book.go()
+            return
+        ((req_id, count),) = out.num_scheduled_tokens.items()
+        request = self.requests[req_id]
+        assert self.v41_multi_seq is not None
+        slot = self.v41_multi_seq.slots.slot_of(req_id)
+        assert slot is not None
+        at, text = request.num_computed_tokens, request.all_token_ids
+        rows = shadow.Rows(
+            req_id,
+            slot,
+            at,
+            count,
+            result=at + count >= len(text),
+            twice=bool(out.v41_twice and req_id in out.v41_twice),
+        )
+        alone = len(self.running) == 1 and not (self.waiting or self.skipped_waiting)
+        may = (
+            alone
+            and at + 1 == len(text)
+            and len(out.scheduled_spec_decode_tokens.get(req_id, ())) == shadow.ROUND - 1
+            and shadow.plain(request.sampling_params)
+            # The round behind this one is a whole one, and there is one.
+            and at + 2 * shadow.ROUND <= self.max_model_len - 1
+            and request.num_output_tokens + shadow.ROUND < request.max_tokens
+        )
+        out.v41_begun, out.v41_shadow = book.step(
+            rows,
+            (lambda begins, end: shadow.tokens(text[begins:end])) if may else None,
+        )
+
+    # -- VLLM_V41_READ_SLICES (v41_read_slices.py) --------------------------
+    def v41_next_turn(self) -> read_slices.Choice:
+        """The engine loop asks before every step: a step to schedule, or Wait
+        (take the oldest step's answer first)."""
+        multi, slices = self.v41_multi_seq, self._v41_slices
+        assert multi is not None and slices is not None
+        for req_id in [r for r in self._v41_held if not slices.lanes.holds(r)]:
+            # Every step that still belongs to the chat has been sent.
+            self.finished_req_ids.add(req_id)
+            self._free_blocks(self._v41_held.pop(req_id))
+        paused = self._pause_state == PauseState.PAUSED_ALL
+        return multi.next_turn(
+            [] if paused else self.running,
+            bool(self.waiting or self.skipped_waiting),
+            len(self.running) < self.max_num_running_reqs
+            and self._pause_state == PauseState.UNPAUSED,
+            self.current_step + 1,
+            any(
+                admission(r) is Admission.EXCLUSIVE
+                for r in itertools.chain(self.waiting, self.skipped_waiting)
+            ),
+            len(self.running) + len(self.waiting) + len(self.skipped_waiting),
+            self._v41_clock(),
+        )
+
+    def _v41_seal(self, scheduler_output: SchedulerOutput) -> None:
+        multi = self.v41_multi_seq
+        assert multi is not None
+        step, self._v41_left = multi.seal(
+            self.requests,
+            scheduler_output.num_scheduled_tokens,
+            scheduler_output.v41_slots or {},
+            any(isinstance(op, SaveOp) for op in scheduler_output.v41_store_ops or ()),
+            bool(scheduler_output.preempted_req_ids),
+        )
+        scheduler_output.v41_read = step
+        if isinstance(step, read_slices.Part) and step.enter is not None:
+            self._v41_entered[step.enter.number] = scheduler_output
+            first = self.requests[step.enter.chat].num_computed_tokens
+            last = first + step.enter.rows - 1
+            if any(r.v41_store_restore is not None for r in scheduler_output.scheduled_new_reqs):
+                first = 0  # the store's rows come back when the chunk begins, on every board
+            kv = self.kv_cache_manager
+            sizes = [g.kv_cache_spec.block_size for g in kv.kv_cache_config.kv_cache_groups]
+            self._v41_writes[step.enter.number] = frozenset(
+                block
+                for size, group in zip(sizes, kv.get_block_ids(step.enter.chat), strict=True)
+                for block in group[first // size : last // size + 1]
+            )
+
+    def _v41_unwritten(self, blocks: KVCacheBlocks) -> bool:
+        """One of these blocks (another chat's, found by its text) is filled by
+        a chunk that is still in a lane."""
+        if not self._v41_writes:
+            return False
+        wanted = {block.block_id for group in blocks.blocks for block in group}
+        return any(wanted & written for written in self._v41_writes.values())
+
+    def v41_answer_of(self, scheduler_output: SchedulerOutput) -> tuple[SchedulerOutput, bool]:
+        """The step whose output comes back with this one, and whether this
+        step samples: a cut chunk's output comes with its last part."""
+        step = scheduler_output.v41_read
+        if not isinstance(step, read_slices.Part):
+            return scheduler_output, scheduler_output.total_num_scheduled_tokens > 0
+        if step.out is None:
+            return SchedulerOutput.make_empty(), False
+        del self._v41_writes[step.out]
+        return self._v41_entered.pop(step.out), True
+
+    def _v41_read_company(self) -> None:
+        """VLLM_V41_COMPANY_FILE, read while no request is open and only then.
+        What was taken from it stands in ``<file>.taken`` for whoever set it."""
+        path = envs.VLLM_V41_COMPANY_FILE
+        if path is None:
+            return
+        with open(path, encoding="utf-8") as file:
+            company = read_slices.read_company(file.read())
+        if company != self.v41_company:
+            logger.info("%s: %s", read_slices.COMPANY_KNOB, company)
+            with open(f"{path}.taken", "w", encoding="utf-8") as file:
+                file.write(f"{company}\n")
+        self.v41_company = company
+        if self._v41_slices is not None:
+            self._v41_slices.enabled = company.slices
 
     def _build_kv_connector_meta(
         self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput
@@ -1618,6 +1803,8 @@ class Scheduler(SchedulerInterface):
 
         session._all_token_ids.extend(update.prompt_token_ids or ())
         session.prompt_token_ids.extend(update.prompt_token_ids or ())
+        if session.token_row is not None:
+            session.token_row = TokenRow(as_i32(session._all_token_ids))
         # Update block hashes for the new tokens.
         session.update_block_hashes()
         session.num_prompt_tokens = len(session.prompt_token_ids)
@@ -1647,6 +1834,13 @@ class Scheduler(SchedulerInterface):
             return {"dropped": key, "entry": entry}
         raise ValueError(f"v41_store_admin: unknown action {action!r}")
 
+    def v41_twice_admin(self, action: str) -> dict:
+        """VLLM_V41_TWICE, through EngineCore's utility call: 'on' or 'off' sets
+        the default for requests that say nothing, 'status' only reads."""
+        if self.v41_twice is None:
+            raise ValueError(f"no think-twice add-on is loaded ({TWICE_KNOB} is not set)")
+        return self.v41_twice.admin(action)
+
     def _v41_init_multi_seq(self, vllm_config: VllmConfig) -> None:
         """VLLM_V41_MULTI_SEQ: one slot per running request, one request per
         step (v41_multi_seq.py). Raises for an unsupported V4.1 config."""
@@ -1662,6 +1856,7 @@ class Scheduler(SchedulerInterface):
         from vllm.v1.core import kv_cache_manager
 
         policy = prefill_policy(self.scheduler_config.enable_chunked_prefill)
+        self._v41_slices = self._v41_make_slices(vllm_config)
         store = None
         if store_requested():
             # VLLM_V41_STORE: imported only with the store on.
@@ -1680,7 +1875,17 @@ class Scheduler(SchedulerInterface):
             # The batch queue holds one step per pipeline stage.
             self.parallel_config.pipeline_parallel_size,
             store=store,
+            slices=self._v41_slices,
         )
+        self.v41_multi_seq.held = self._v41_held
+        if envs.VLLM_V41_TWICE:
+            self.v41_twice = ThinkTwice(
+                envs.VLLM_V41_TWICE, envs.VLLM_V41_TWICE_SAID, envs.VLLM_V41_TWICE_READS
+            )
+        if envs.VLLM_V41_SHADOW:
+            shadow.require(vllm_config)
+            rings = self.v41_multi_seq.slots.rings
+            self.v41_shadow = shadow.Book(lambda slot, upto: rings[slot].touched(upto))
         self.kv_cache_manager.v41_multi_seq_slots = self.v41_multi_seq.slots
         logger.info(
             "VLLM_V41_MULTI_SEQ=1 active (scheduler): %s; prefill beside "
@@ -1695,10 +1900,49 @@ class Scheduler(SchedulerInterface):
             else f"= the token budget ({self.max_num_scheduled_tokens})",
         )
 
+    def _v41_make_slices(self, vllm_config: VllmConfig) -> read_slices.ReadSlices | None:
+        ms = read_slices.part_ms(envs.VLLM_V41_READ_SLICES)
+        if ms == 0:
+            return None
+        boards = self.parallel_config.pipeline_parallel_size
+        problems = read_slices.start_problems(
+            boards,
+            envs.VLLM_PP_LAYER_PARTITION,
+            envs.VLLM_V41_PP_BULK,
+            envs.VLLM_V41_PP_HOP6,
+            envs.VLLM_V41_ONE_SPLIT,
+            envs.VLLM_V41_PP_HOP_STREAM_WAIT,
+            vllm_config.use_v2_model_runner,
+            bool(self.scheduler_config.async_scheduling),
+        )
+        if problems:
+            raise ValueError(f"{read_slices.KNOB}={ms} cannot start: {'; '.join(problems)}")
+        layout = read_slices.LAYOUTS[boards]
+        logger.info(
+            "%s=%d active (scheduler): a prompt read beside a writing chat is cut into parts of "
+            "about %d ms, one round of every writing chat between two parts; %d boards, a chunk "
+            "starts on the next board %s parts after its end; a lone read is cut within %g s of "
+            "company.",
+            read_slices.KNOB, ms, ms, boards, layout.lag[ms], envs.VLLM_V41_READ_SLICES_CALM,
+        )
+        return read_slices.ReadSlices(layout, ms, envs.VLLM_V41_READ_SLICES_CALM)
+
     def _v41_begin_step(self, token_budget: int) -> int:
         """Choose the step's request; returns the step's token budget."""
         multi = self.v41_multi_seq
         assert multi is not None
+        if self._v41_slices is not None and not isinstance(multi.choice, read_slices.Today):
+            if multi.choice is None:
+                raise read_slices.Fault(f"{read_slices.KNOB}: a step nobody chose (v41_next_turn)")
+            multi.begin_cut(
+                multi.choice,
+                self.running,
+                any(
+                    admission(r) is Admission.EXCLUSIVE
+                    for r in itertools.chain(self.waiting, self.skipped_waiting)
+                ),
+            )
+            return token_budget
         multi.begin_step(
             self.running,
             bool(self.waiting or self.skipped_waiting),
@@ -1715,11 +1959,42 @@ class Scheduler(SchedulerInterface):
                 and self.running
                 and self.waiting
                 and not self.skipped_waiting
-                and len(self.running) + len(self.waiting) <= 5
+                and len(self.running) + len(self.waiting)
+                <= multi.burst_requests
                 else ()
             ),
         )
+        if read_half.ON and token_budget == self.max_num_scheduled_tokens and (wide := self._v41_reads_alone()):
+            return wide
         return multi.step_token_budget(token_budget)
+
+    def _v41_reads_alone(self) -> int:
+        """VLLM_V41_READ_HALF: the rows this step may take if there is one request and nobody else: its next two or
+        three chunks, if there are free blocks for them. One that begins is offered the most, and _v41_first_rows
+        decides once it is known where it begins. 0: a step as ever."""
+        multi = self.v41_multi_seq
+        assert multi is not None
+        if len(self.running) + len(self.waiting) + len(self.skipped_waiting) != 1:
+            return 0
+        if not self.running:
+            return read_half.STEP if multi.admits_alone() else 0
+        request = self.running[0]
+        rows = multi.wide_rows(request, request.num_computed_tokens)
+        if not rows or not self.kv_cache_manager.has_room(request, rows, self.num_lookahead_tokens):
+            return 0
+        multi.take_wide(rows)
+        return rows
+
+    def _v41_first_rows(self, request: Request, computed: int, found: KVCacheBlocks, rows: int) -> int:
+        """VLLM_V41_READ_HALF: the rows of the first step of a request that begins alone behind ``computed`` rows,
+        of which ``found`` are the blocks."""
+        multi = self.v41_multi_seq
+        assert multi is not None
+        wide = multi.wide_rows(request, computed, admission=True)
+        if not wide or not self.kv_cache_manager.has_room(request, wide, self.num_lookahead_tokens, computed, found):
+            return min(rows, self.max_num_scheduled_tokens)
+        multi.take_wide(wide)
+        return wide
 
     def _v41_end_step(
         self,
@@ -2024,6 +2299,11 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        if self._v41_slices is not None:
+            self._v41_slices.answered()  # the engine applies every step's answer, in the order sent
+        if isinstance(scheduler_output.v41_shadow, shadow.Offer):
+            assert self.v41_shadow is not None
+            self.v41_shadow.answered(scheduler_output.v41_shadow, model_runner_output.v41_shadow)
         if self.v41_multi_seq is not None and self.v41_multi_seq.slots.store is not None:
             # VLLM_V41_STORE: every worker ran this step's
             # restores; the chunks they read are no longer held.
@@ -2647,8 +2927,12 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
+            if not self.requests:
+                self._v41_read_company()
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            if self.v41_twice is not None:
+                self.v41_twice.add(request)
             if self.connector is not None:
                 self.connector.on_new_request(request)
             if self.log_stats:
@@ -2727,9 +3011,15 @@ class Scheduler(SchedulerInterface):
         request_id = request.request_id
         if self.dspark_cut_stats is not None:
             self.dspark_cut_stats.forget(request_id)
-        self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
+        if self._v41_slices is not None and self._v41_slices.lanes.holds(request_id):
+            # A chunk of it is cut on some board: its slot, its blocks and its
+            # state on the workers stay until that chunk has left the last lane
+            # (v41_next_turn).
+            self._v41_held[request_id] = request
+            return kv_xfer_params
+        self.finished_req_ids.add(request_id)
 
         delay_free_blocks |= connector_delay_free_blocks
         if not delay_free_blocks:
@@ -2763,7 +3053,7 @@ class Scheduler(SchedulerInterface):
         return num_waiting + len(self.running)
 
     def has_finished_requests(self) -> bool:
-        if self.finished_req_ids:
+        if self.finished_req_ids or self._v41_held:
             return True
         if self.connector is None:
             return False
@@ -2785,6 +3075,11 @@ class Scheduler(SchedulerInterface):
         is no running requests taking KV cache.
         """
         if reset_running_requests:
+            if self._v41_slices is not None and not self._v41_slices.lanes.empty():
+                raise RuntimeError(
+                    f"{read_slices.KNOB}: running requests cannot be set back while a prompt "
+                    "chunk is cut"
+                )
             # For logging.
             timestamp = time.monotonic()
             # Invalidate all the current running requests KV's by pushing them to

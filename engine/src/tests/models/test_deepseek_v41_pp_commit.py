@@ -359,6 +359,11 @@ def _stage_model(start, end, drop_guard=False):
     model = SimpleNamespace(
         start_layer=start,
         end_layer=end,
+        stage=SimpleNamespace(
+            is_first=start == 0,
+            is_last=end == LAYERS,
+            commits=start == 0,  # contract.py: the first stage, or a middle one with states
+        ),
         layers=[layer(i) if start <= i < end else None for i in range(LAYERS)],
         hash_state=_State() if start == 0 else None,
         stage_commit=StageCommit() if start == 0 and end < LAYERS else None,

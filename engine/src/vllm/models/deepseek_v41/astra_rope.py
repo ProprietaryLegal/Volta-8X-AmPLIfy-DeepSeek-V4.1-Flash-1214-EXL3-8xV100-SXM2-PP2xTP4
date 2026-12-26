@@ -55,6 +55,7 @@ def _astra_inverse_qdq(
     ring,
     LENGTH,
     DO_RING: tl.constexpr,
+    STEP: tl.constexpr,
 ):
     # Four complete 128-value groups per head. Pairs never cross a program
     # boundary, so the input can alias the result throughout prefill.
@@ -65,13 +66,17 @@ def _astra_inverse_qdq(
         a, b = tl.split(tl.reshape(row.to(tl.float32), (256, 2)))
         index = tl.arange(0, 256)
         i = index % 32
-        position = tl.load(positions + token).to(tl.int64)
-        if position < LENGTH:
-            c = tl.load(table + position * 64 + i)
-            s = tl.load(table + position * 64 + 32 + i)
+        if STEP:  # step_rope: row t of the table belongs to token t
+            c = tl.load(table + token * 64 + i)
+            s = tl.load(table + token * 64 + 32 + i)
         else:
-            angle = position.to(tl.float32) * tl.load(table + LENGTH * 64 + i)
-            c, s = tl.cos(angle), tl.sin(angle)
+            position = tl.load(positions + token).to(tl.int64)
+            if position < LENGTH:
+                c = tl.load(table + position * 64 + i)
+                s = tl.load(table + position * 64 + 32 + i)
+            else:
+                angle = position.to(tl.float32) * tl.load(table + LENGTH * 64 + i)
+                c, s = tl.cos(angle), tl.sin(angle)
         s = -s
         rotary = index >= 224
         even = tl.where(rotary, a * c - b * s, a)
@@ -98,9 +103,17 @@ def inverse_qdq(
     valid: torch.Tensor | None = None,
     *,
     inplace: bool = False,
+    angles: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply the target post-attention transform. Prefill owns its scratch."""
+    """Apply the target post-attention transform. Prefill owns its scratch.
+
+    ``angles``: the step's rotation rows (step_rope), read instead of ``table``.
+    """
     tokens = output.shape[0]
+    if angles is not None:
+        if angles.shape[0] < tokens:
+            raise ValueError("V4.1 step rope has fewer rows than the step")
+        table = angles
     do_ring = ring is not None
     if not (
         groups == 2
@@ -118,7 +131,7 @@ def inverse_qdq(
         and table.is_contiguous()
         and table.device == output.device
         and (
-            (inplace and tokens > 8 and not do_ring)
+            (inplace and tokens >= 1 and not do_ring)
             or (not inplace and 1 <= tokens <= 6)
         )
     ):
@@ -151,6 +164,7 @@ def inverse_qdq(
         ring if do_ring else output,
         table.shape[0] - 1,
         DO_RING=do_ring,
+        STEP=angles is not None,
         num_warps=4,
         enable_fp_fusion=False,
     )
@@ -158,21 +172,28 @@ def inverse_qdq(
 
 
 @triton.jit
-def _forward_pairs(a, b, positions, table, token, index, LENGTH):
-    position = tl.load(positions + token).to(tl.int64)
+def _forward_pairs(
+    a, b, positions, table, token, index, LENGTH, STEP: tl.constexpr
+):
     i = index % 32
-    if position < LENGTH:
-        c = tl.load(table + position * 64 + i)
-        s = tl.load(table + position * 64 + 32 + i)
+    if STEP:
+        c = tl.load(table + token * 64 + i)
+        s = tl.load(table + token * 64 + 32 + i)
     else:
-        angle = position.to(tl.float32) * tl.load(table + LENGTH * 64 + i)
-        c, s = tl.cos(angle), tl.sin(angle)
+        position = tl.load(positions + token).to(tl.int64)
+        if position < LENGTH:
+            c = tl.load(table + position * 64 + i)
+            s = tl.load(table + position * 64 + 32 + i)
+        else:
+            angle = position.to(tl.float32) * tl.load(table + LENGTH * 64 + i)
+            c, s = tl.cos(angle), tl.sin(angle)
     return a * c - b * s, a * s + b * c
 
 
 @triton.jit
 def _astra_prepare(
-    q, kv, kv_weight, positions, table, q_out, window, LENGTH, EPS: tl.constexpr
+    q, kv, kv_weight, positions, table, q_out, window, LENGTH, EPS: tl.constexpr,
+    STEP: tl.constexpr,
 ):
     token, job = tl.program_id(0), tl.program_id(1)
     if job == 0:
@@ -184,7 +205,7 @@ def _astra_prepare(
         normed = result.to(tl.float16).to(tl.float32)
         a, b = tl.split(tl.reshape(normed, (256, 2)))
         index = tl.arange(0, 256)
-        u, v = _forward_pairs(a, b, positions, table, token, index, LENGTH)
+        u, v = _forward_pairs(a, b, positions, table, token, index, LENGTH, STEP)
         even = tl.where(index >= 224, u, a)
         odd = tl.where(index >= 224, v, b)
         roped = tl.reshape(tl.join(even, odd), (4, 128)).to(tl.float16).to(tl.float32)
@@ -199,7 +220,7 @@ def _astra_prepare(
         row = tl.load(q + base + col, nonrotary, 0)
         qa, qb = tl.split(tl.reshape(raw_pairs, (32, 2)))
         qu, qv = _forward_pairs(
-            qa, qb, positions, table, token, tl.arange(0, 32), LENGTH
+            qa, qb, positions, table, token, tl.arange(0, 32), LENGTH, STEP
         )
         tl.store(q_out + base + col, row, nonrotary)
         tl.store(q_out + base + tail, tl.reshape(tl.join(qu, qv), (64,)))
@@ -212,8 +233,13 @@ def prepare_q_window(
     eps: float,
     positions: torch.Tensor,
     table: torch.Tensor,
+    angles: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     tokens = q.shape[0]
+    if angles is not None:
+        if angles.shape[0] < tokens:
+            raise ValueError("V4.1 step rope has fewer rows than the step")
+        table = angles
     if not (
         1 <= tokens <= 6
         and q.shape == (tokens, 16, 512)
@@ -249,6 +275,7 @@ def prepare_q_window(
         window,
         table.shape[0] - 1,
         EPS=eps,
+        STEP=angles is not None,
         num_warps=4,
         enable_fp_fusion=False,
     )

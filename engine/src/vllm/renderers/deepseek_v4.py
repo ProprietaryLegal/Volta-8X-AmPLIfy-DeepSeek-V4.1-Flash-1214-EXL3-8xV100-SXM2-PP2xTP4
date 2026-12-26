@@ -8,6 +8,7 @@ from vllm.entrypoints.chat_utils import (
     parse_chat_messages,
     parse_chat_messages_async,
 )
+from vllm.entrypoints.kept_chat import KeptChats
 from vllm.logger import init_logger
 from vllm.tokenizers.deepseek_v4 import DeepseekV4Tokenizer
 from vllm.utils.async_utils import make_async
@@ -21,6 +22,8 @@ logger = init_logger(__name__)
 
 
 class DeepseekV4Renderer(BaseRenderer[DeepseekV4Tokenizer]):
+    _kept: KeptChats | None = None  # VLLM_V41_KEPT_CHAT: DeepseekV41Renderer's
+
     def __init__(
         self,
         config: VllmConfig,
@@ -73,6 +76,7 @@ class DeepseekV4Renderer(BaseRenderer[DeepseekV4Tokenizer]):
             content_format="string",
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            kept=self._kept,
         )
 
         prompt_raw = await self._apply_chat_template_async(

@@ -130,6 +130,10 @@ class EngineCoreRequest(
     # KV-transfer request is rejected on the D node before engine admission.
     abort_immediately: bool = False
 
+    # VLLM_V41_TOKEN_I32 (vllm/v1/token_i32.py): prompt_token_ids as int32, set
+    # on the way to the engine core only, with prompt_token_ids None.
+    prompt_i32: np.ndarray | None = None
+
     @property
     def params(self) -> SamplingParams | PoolingParams:
         """Return the processed params (sampling or pooling)."""

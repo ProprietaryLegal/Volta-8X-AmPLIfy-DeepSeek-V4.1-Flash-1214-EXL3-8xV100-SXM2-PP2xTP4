@@ -13,24 +13,25 @@ scripts/install.sh                                     # every step below, one a
 ```
 
 `install.sh` can be stopped at any time and started again; a finished step is not done twice. A download that breaks off now and then
-can be left to itself: `until scripts/weights.sh; do sleep 60; done`. The same by hand:
+can be left to itself: `until scripts/model.sh; do sleep 60; done`. The same by hand:
 
 | Step | What it does | Needs |
 |---|---|---|
-| `scripts/check.sh` | says what this machine has and what is missing: programs, driver, cards and their NVLink boards, memory, drive. Changes nothing | |
+| `scripts/check.sh` | says what this machine has and what is missing: programs, driver, cards and their NVLink boards, memory, drive. Once the engine is built it also tries the copies between the cards and says which switches of `config/engine.env` do not go together. Changes nothing | |
 | `scripts/toolchain.sh` | NVIDIA's compiler, CUDA 12.8, 12.6 and 12.4, from NVIDIA's archives into the build folder. No root | 1.9 GB download |
-| `scripts/build.sh` | the Python environment (every package by hash), the engine from [`engine/src`](engine/src), the 20 kernel libraries from [`kernels/`](kernels) | 6 GB download, 4 GB of memory for each of `JOBS` compilers, no card |
-| `scripts/weights.sh` | the weights, every file and every part checked | 318 GB download |
-| `scripts/convert.sh` | the files the server reads | 317 GB, no card |
+| `scripts/build.sh` | the Python environment (every package by hash), the engine from [`engine/src`](engine/src), the 79 kernel libraries from [`kernels/`](kernels) | 6 GB download, 4 GB of memory for each of `JOBS` compilers, no card |
+| `scripts/model.sh` | the model: the files of [this build's page](https://huggingface.co/ProprietaryLegal/Volta-8X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-8xV100-SXM2-PP2xTP4), and from [the twelve-card build's](https://huggingface.co/ProprietaryLegal/Volta-12X-AmPLIfy-DeepSeek-V4.1-Flash-1214-NVFP4-12xV100-SXM2-PP3xTP4) the experts in the model's own format, by byte range. Everything is checked | 352 GB download |
+| `scripts/weights.sh`, only with `install.sh --convert` | the original weights without the experts, every file and every part checked | 123 GB download |
+| `scripts/convert.sh`, only with `install.sh --convert` | the dense weights, the drafter and the Engram tables, made from the original weights; `model.sh` then fetches only the experts | no card |
 | `scripts/start.sh` | starts the server and waits until it answers; if it was started before, only waits. Ctrl-C while it loads ends it | eight free cards |
 | `scripts/smoke.sh` | six questions with known answers | |
 | `scripts/stop.sh` | ends the server and waits until its processes are gone | |
 
 Each script stops with one plain line if something it needs is missing.
 
-**What was not run.** These scripts, with the converted experts they make, have not yet started a server on eight real cards.
-The published figures are from the same engine source, switches and dense weights, installed by hand. The 318 GB were not downloaded in
-one go.
+**How long a start takes.** On our machine, on 2026-12-26, the very first start answered after 8 minutes 20 seconds: none of the model files was in memory, and the server made 444 small card
+programs, which it keeps in `~/.triton/cache`. The second start answered after 6 minutes 37 seconds. It made no program again, but 79 of the 85 GB of expert files had to be read from the drive once more, because other
+work had pushed them out of memory. A start with all files still in memory was not timed.
 
 ## What you need
 
@@ -41,8 +42,11 @@ one go.
   not know the V100. 580 is the last series that supports it. No CUDA has to be installed.
 - **64 GiB of memory.** Our machine has 1 TB, and what the server does not use holds the Engram file in the page cache; less was
   not tried.
-- **Drive space**: 30 GB for the build, 318 GB for the downloaded weights, 317 GB for the converted model. After the conversion the
-  downloaded weights can be deleted. The converted model belongs on NVMe: the server reads its Engram table from there while it answers.
+- **Drive space**: 30 GB for the build, 352 GB for the model. `--convert` needs another 123 GB until the original
+  weights are deleted. The model belongs on NVMe: the server reads its Engram table from there while it answers.
+
+While the server loads, `scripts/start.sh` reads the files in `parts/` (85 GB) into memory, six at a time, if 1.3 times their size is
+available; it says so in one line, and with less it leaves the reading to the server.
 
 ## Settings
 
@@ -51,9 +55,10 @@ the memory limit of a card, the number of compilers. The two other files are the
 
 - [`config/serve.yaml.in`](config/serve.yaml.in): two stages of four cards, 20 layers each, four requests at once, 524,288 tokens of
   context each, DSpark with five guesses, thinking on unless a request says `"chat_template_kwargs": {"thinking": false}`.
-- [`config/engine.env`](config/engine.env): the engine's switches, those of the "on" columns in the [README](README.md). The five
-  that belong to EXL3 are explained in the [kit's page](kit/EXL3-8CARD-over-PP3KIT23/README.md). Leave `VLLM_V41_STORE` and
-  `VLLM_V41_MULTI_ROWS` off: the loader refuses EXL3 with either.
+- [`config/engine.env`](config/engine.env): the engine's switches. Most name one kernel or one step; the settings were tested together.
+  After a change run `scripts/check.sh --quick`: it names a switch that lacks another one.
+  Leave `VLLM_V41_STORE` and `VLLM_V41_MULTI_ROWS` off: the loader refuses EXL3 with either.
+- [`config/official-experts.json`](config/official-experts.json): the experts that run in the model's own format.
 
 The server listens on `127.0.0.1:8000` and has no password. If you open it to a network, put something in front that asks for one.
 
@@ -72,40 +77,33 @@ Between the boards data goes over PCIe. Two things there can go wrong, and `scri
   `NCCL_P2P_LEVEL=PXB` in `config/engine.env` allows direct copies only below one switch and sends the rest through host memory.
   `NVL` is the careful setting: only NVLink is direct.
 
-Power and clocks are yours to set. The published speeds were measured at 185 W a card, with the memory clock at 1,053 MHz on the
-first stage's cards and at the stock 877 MHz on the second's.
+Power and clocks are yours to set. The published speeds were measured at 230 W on the first four cards, 185 W on the other four, with the memory clock at
+1,053 MHz on all eight cards (stock is 877).
 
 ## The weights
 
-Two public checkpoints are read, and only the parts that are needed:
+| File in `MODEL_DIR` | What | Made with |
+|---|---|---|
+| `parts/`, `experts/` | 7,911 experts in EXL3, 160 files, one for each layer and card, in `parts/`: each expert in four parts, one a card. `experts/` has the two lists | [exllamav3](https://github.com/turboderp-org/exllamav3) and our packer: 7,204 encoded by us from the original weights, 707 taken from [Avifenesh](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw) at `982bd4a3`. The packer puts the bits in another order and changes none |
+| `official/` | 7,449 experts as DeepSeek published them, 160 files with holes where the others would be: a listing shows 289 GB, the drive holds 140 GB | [`convert/official.py`](convert/official.py) fetches their bytes from the page of our twelve-card build, which runs all experts in this form |
+| `engram.bin` | the Engram tables: codes and scales side by side in rows of 144 bytes, nothing rounded | [`convert/engram.py`](convert/engram.py) |
+| `dense.gguf` | the other weights of the 40 layers: Q8_0 and Q5_K by ggml's own quantizer, the rest exact | [`convert/dense.py`](convert/dense.py) |
+| `coarse-head/` | a small table made from the drafter's own output head and public texts. It ranks the words of a guess, and only the leaders get their exact score from the head. It changes how many guesses are kept, not the probabilities of the text; 55 MB | [`convert/coarse_head.py`](convert/coarse_head.py), from the output head and from states of the drafter that you record yourself; the file's own states are not published, because they lie beside texts |
+| `drafter/` | the drafter's shards as they are, with a configuration of their own | [`convert/drafter.py`](convert/drafter.py) |
 
-| From | What | Bytes |
-|---|---|---:|
-| [Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw) at `982bd4a3` | the routed experts of the 40 layers | 194.8 GB |
-| [LibertAIDAI/DeepSeek-V4.1-Flash-1214-NVFP4](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-NVFP4) at `cfb4d6fa`, whole files | embedding, head, drafter, Engram tables | 115.4 GB |
-| the same, by byte range ([`convert/ranges.py`](convert/ranges.py)) | everything in the 40 layers that is not a routed expert | 7.7 GB of 313 |
+Every file is compared with a sha256 of this repository when it is downloaded, and the engine checks the experts again at every start.
 
-`scripts/convert.sh` makes four things from them:
+`engram.bin`, `dense.gguf` and `drafter/` can also be made on your machine: `scripts/install.sh --convert` downloads 123 GB of
+[LibertAIDAI/DeepSeek-V4.1-Flash-1214-NVFP4](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-NVFP4) at `cfb4d6fa` and gives the same
+bytes. The names and shapes in `dense.gguf` and four small integer tables come from a published GGUF of the model's sister release; the script
+reads 6 MB of it by byte range, no weight. The experts are downloaded in every case; how ours were encoded, and with which programs: [`convert/experts`](convert/experts/).
 
-| File | How |
-|---|---|
-| `experts/` | [`convert/experts.py`](convert/experts.py): 160 files, one for each layer and card, 96 whole experts in each. The bits are put in another order and not changed |
-| `engram.bin` | [`convert/engram.py`](convert/engram.py): codes and scales side by side in rows of 144 bytes, nothing rounded |
-| `dense.gguf` | [`convert/dense.py`](convert/dense.py): Q8_0 and Q5_K by ggml's own quantizer, the rest exact |
-| `drafter/` | [`convert/drafter.py`](convert/drafter.py): its shards as they are, with a configuration of their own |
-
-`dense.gguf` and `engram.bin` must have the sha256 of the files we measured with. The names and shapes in `dense.gguf` and four small
-integer tables come from a published GGUF of the model's sister release; the script reads 6 MB of it by byte range, no weight.
-
-**Which card holds which expert** is not in the weights. `convert/experts.py` gives the cards of a stage the same number of bytes and
-spreads the experts that are asked for often. It estimates how often from the public weights, by sending rows of the embedding
-through each layer's router. Our own files used a private count that we do not publish, so your placement, and with it the last
-digits of some sums and your speeds, can differ from ours.
+Every card of a stage holds about a quarter of each expert. The cards of a stage get the same number of bytes, and experts that public text asks for
+often are spread.
 
 ## Before you trust it
 
-Read a long prompt twice and compare the answers. Turn the settings off and compare again: they should match byte for byte. Off is
-`cat kit/EXL3-8CARD-over-PP3KIT23/env/{base,plain}.env > config/engine.env` and a new start; `git checkout config/engine.env` puts them back. Fill all four slots once and watch the fullest card. Stop on a new Xid line in the
+Read a long prompt twice and compare the answers: greedy, on an idle server, they should be the same. Fill all four slots once and watch the fullest card. Stop on a new Xid line in the
 kernel log, an ECC error or 80 C.
 
 ## If something goes wrong
@@ -113,9 +111,8 @@ kernel log, an ECC error or 80 C.
 - `build/logs/` holds the log of each build step, `build/run/server.log` the server's.
 - A start that ends with "out of memory" on a card: something else uses that card, or `CARD_LIMIT_MIB` is higher than your driver leaves free.
 - A build that was stopped goes on where it was. After a `git pull`: `scripts/stop.sh`, then `scripts/install.sh`; it builds what changed.
+  If you have the model of before 2026-12-26, delete `experts/` in `MODEL_DIR` first; the other files stay.
   To start over, delete `build/venv` for the Python packages, `build/engine` and `build/wheel` for the engine, `build/kernels` for the kernel libraries, and run `scripts/build.sh`.
-- "Hi" or "Hello" without a system prompt often gets a broken answer: that is the model, not your installation ([README, Limits](README.md#limits)).
-  Test with a real question, or run `scripts/smoke.sh`.
 - A kernel library is missing or was built for another torch: delete `build/kernels` and run `scripts/build.sh` again.
 
 The kit of the first release has [its own page](kit/EXL3-8CARD-over-PP3KIT23/README.md), with the programs that check the EXL3 kernels

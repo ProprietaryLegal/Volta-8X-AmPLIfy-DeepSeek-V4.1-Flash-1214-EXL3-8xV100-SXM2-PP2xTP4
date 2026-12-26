@@ -21,7 +21,11 @@ _POST_REGISTER = envs.VLLM_V41_ATTN_POST_PREFILL
 
 
 def reuse_attention_output(
-    output: torch.Tensor, positions: torch.Tensor, table: torch.Tensor, groups: int
+    output: torch.Tensor,
+    positions: torch.Tensor,
+    table: torch.Tensor,
+    groups: int,
+    angles: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Consume fresh target attention scratch; caller must own its last use."""
     global _logged_reuse
@@ -30,7 +34,9 @@ def reuse_attention_output(
     if _POST_REGISTER and output.shape[0] > 8 and groups == 2:
         from .astra_rope import inverse_qdq
 
-        result = inverse_qdq(output, positions, table, groups, inplace=True)
+        result = inverse_qdq(
+            output, positions, table, groups, inplace=True, angles=angles
+        )
     else:
         rotated = apply_rope(output, positions, table, inverse=True, inplace=True)
         result = attention_qdq(rotated.reshape(output.shape[0], groups, 4096), inplace=True)

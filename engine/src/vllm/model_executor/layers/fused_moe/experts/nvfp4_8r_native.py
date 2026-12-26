@@ -35,6 +35,7 @@ from vllm.model_executor.layers.fused_moe.experts.expert_pack576 import (
     FileKey, Layout, PACKED_FORMAT, PackedPack, SWITCH, requested_layout,
 )
 from vllm.model_executor.layers.fused_moe.experts import nvfp4_8r_group_plan as gplan
+from vllm.model_executor.layers.fused_moe.experts import pack_ahead
 from vllm.model_executor.layers.fused_moe.experts import nvfp4_8r_iq_tail as iqt
 from vllm.model_executor.layers.fused_moe.experts import nvfp4_8r_qpn_rb as qrb
 from vllm.model_executor.layers.fused_moe.experts import nvfp4_8r_stats as route_stats
@@ -54,6 +55,7 @@ from vllm.model_executor.layers.quantization.gguf_expert_cache import (
 )
 
 if TYPE_CHECKING:
+    from vllm.model_executor.kernels.v41route4_bind import Routes
     from vllm.model_executor.layers.fused_moe.experts.nvfp4_8r_warm_prefill import (
         IqLayerPrefill,
         IqStagePrefill,
@@ -408,6 +410,35 @@ class NativeExpertSet:
         return cls(*dests, g1, g2, order, layout=layout)
 
     @classmethod
+    def from_files(
+        cls, files: tuple[pack_ahead.CheckedFile, ...], device: torch.device,
+    ) -> NativeExpertSet:
+        """from_raw's set of all experts, from a layer's packed576 files (VLLM_V41_LOAD_AHEAD): expert ``id`` in slot ``id``."""
+        ids = [e for f in files for e in f.ids]
+        if sorted(ids) != list(range(NUM_EXPERTS)):
+            raise ValueError(f"the files hold {len(ids)} records, not each of the {NUM_EXPERTS} experts once")
+        layout = Layout.PACKED
+        order = qpn_fragment_order(_cuda_index(device))
+        dests = [torch.empty(sh, dtype=torch.uint8, device=device) for sh in cls._shapes(NUM_EXPERTS, layout)]
+        g1 = torch.empty(NUM_EXPERTS, dtype=torch.float32, device=device)
+        g2 = torch.empty(NUM_EXPERTS, dtype=torch.float32, device=device)
+        for f in files:
+            for i in range(0, len(f.ids), pack_ahead.PART):
+                slots = torch.tensor(f.ids[i : i + pack_ahead.PART], device=device)
+                w1c, w1s, w3c, w3s, w2c, w2s = _split_records(
+                    pack_ahead.upload(f.records[i : i + pack_ahead.PART], device), layout
+                )
+                for codes, scales, q, s, g in (
+                    (torch.cat((w1c, w3c), 1), torch.cat((w1s, w3s), 1), dests[0], dests[1], g1),
+                    (w2c.contiguous(), w2s.contiguous(), dests[2], dests[3], g2),
+                ):
+                    g.index_copy_(0, slots, rebase_e8m0_for_fp16(scales).to(device))
+                    qc, qs = pack_ahead.permute(codes, scales, order)
+                    q.index_copy_(0, slots, qc)
+                    s.index_copy_(0, slots, qs)
+        return cls(*dests, g1, g2, order, layout=layout)
+
+    @classmethod
     def from_raw_host(
         cls, raw: torch.Tensor, device: torch.device, chunk: int = 32
     ) -> NativeExpertSet:
@@ -756,6 +787,12 @@ class NativeV41Moe:
         self.max_tokens = max_tokens
         # Set by three_tier when the stats switch is on; None otherwise.
         self.stats: route_stats.RouteStats | None = None
+        # Set around one call by a caller that sums a row's routes itself
+        # (six_rows.py): forward returns them, and `kept` is their weights.
+        self.keep_routes = False
+        self.kept: torch.Tensor | None = None
+        # The same caller's work plan for that call, when its router made one (v41route4_bind.Routes).
+        self.planned: Routes | None = None
         self.cold = cold
         self.cold_slot_of_expert = None
         if cold is not None:
@@ -832,6 +869,13 @@ class NativeV41Moe:
         self.inter_full = envs.VLLM_V41_EXPERT_INTER_FULL
         self.six_w13 = envs.VLLM_V41_EXPERT6_W13
         self.six_w2 = envs.VLLM_V41_EXPERT6_W2
+        self.slim_six = envs.VLLM_V41_SLIM_EXPERTS6
+        if self.slim_six:
+            if not (self.six_w13 and self.six_w2):
+                raise ValueError("VLLM_V41_SLIM_EXPERTS6 requires VLLM_V41_EXPERT6_W13 and VLLM_V41_EXPERT6_W2")
+            from vllm.model_executor.kernels import v41slimx_bind
+
+            v41slimx_bind._library()  # a missing or changed library stops the boot
         if (self.tile_decode or self.tile_prefill or self.expert_panels
                 or self.w13_k64 or self.reduce_prefill or self.six_w13 or self.six_w2 or self.act6 or self.act_prefill):
             if (experts.layout is not Layout.PACKED or experts.num_slots != NUM_EXPERTS
@@ -1015,6 +1059,10 @@ class NativeV41Moe:
         """([(bank, perm, gids, goff)] of the QPN launches of one decode call,
         the IQ slot of every route as int32 [6 M] when the plan kernel writes
         it (a three-tier layer with the fused tail) and None otherwise)."""
+        if (made := self.planned) is not None:
+            if topk_ids.data_ptr() != made.experts.data_ptr():
+                raise RuntimeError("VLLM_V41_ROUTE4: the plan belongs to other experts")
+            return [(self.experts, made.perm, made.groups, made.starts)], None
         if self._planner is not None:
             if self.group6 and topk_ids.shape == (6, TOP_K):
                 b = self._planner.buffers
@@ -1073,8 +1121,13 @@ class NativeV41Moe:
         y13, inter, y2, out = self.y13[:s], self.inter[:s], self.y2[:s], self.out[:m]
         tiled = self.tile_decode and m >= 6
         # Each launch writes only the slot rows of its own groups.
+        slim_six = self.slim_six and m == 6
+        if slim_six:
+            from vllm.model_executor.kernels.v41slimx_bind import six
         for e, perm, gids, goff in launches:
-            if self.six_w13 and m == 6:
+            if slim_six:
+                six(False, x, e.q13, e.s13, e.g1, perm, gids, goff, y13)
+            elif self.six_w13 and m == 6:
                 torch.ops.v41tiles.w13_six(x, e.q13, e.s13, e.g1, perm, gids, goff, y13)
             elif tiled:
                 torch.ops.v41tiles.w13(x, e.q13, e.s13, e.g1, perm, gids, goff, y13)
@@ -1091,7 +1144,10 @@ class NativeV41Moe:
             g = y13[:, :TP_INTER].float().clamp(max=SWIGLU_LIMIT)
             u = y13[:, TP_INTER:].float().clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT)
             inter[:, :TP_INTER].copy_(torch.nn.functional.silu(g) * u)
-        if self.six_w2 and m == 6:
+        if slim_six:
+            for e, perm, gids, goff in launches:
+                six(True, inter, e.q2, e.s2, e.g2, perm, gids, goff, y2)
+        elif self.six_w2 and m == 6:
             for e, perm, gids, goff in launches:
                 torch.ops.v41tiles.w2_six(inter, e.q2, e.s2, e.g2, perm, gids, goff, y2)
         elif tiled:
@@ -1123,6 +1179,9 @@ class NativeV41Moe:
             iq_ids, w_native = self._iq_routes(topk_ids, topk_weights)
             _mtp_weighted_reduce(y2, w_native.contiguous(), out)
             return out + self._iq_partial(x, iq_ids, topk_weights).float()
+        if self.keep_routes:
+            self.kept = topk_weights.contiguous()
+            return y2
         _mtp_weighted_reduce(y2, topk_weights.contiguous(), out)
         return out
 
@@ -1156,8 +1215,12 @@ class NativeV41Moe:
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         batch_experts: int = 32,
+        shared: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Any-M eager path (prefill chunks; never graph-captured).
+
+        With ``shared``, the shared expert's FP16 output, the result is FP16:
+        shared + half(routed sum), as the caller would have added them.
 
         Hot experts run from HBM. The cold experts this chunk routes to are
         staged from host RAM into HBM in batches of ``batch_experts`` by a
@@ -1283,6 +1346,12 @@ class NativeV41Moe:
             del y, xin
         assert y2 is not None
         del inter
+        if shared is not None:
+            if iq_prefill is not None:
+                raise RuntimeError("VLLM_V41_FFN_SUM needs every expert on the card")
+            from vllm.model_executor.kernels.v41_layer_sums import ffn_sum
+
+            return ffn_sum(y2, topk_weights.contiguous(), shared)
         out = torch.empty((m, HIDDEN), dtype=torch.float32, device=dev)
         if iq_prefill is None:
             if self.reduce_prefill and 1024 <= m <= 4096:
@@ -1702,6 +1771,7 @@ def build_layer(
     device: torch.device,
     max_tokens: int,
     stage_prefill: IqStagePrefill | None,
+    ahead: pack_ahead.PackAhead | None = None,
 ) -> NativeV41Moe:
     """One layer's TP slice from its tier array (int8 [384] of tiers.Tier).
 
@@ -1710,7 +1780,8 @@ def build_layer(
     experts also gets their IQ records in HBM from ``iq_source`` and is the
     three-tier object; a layer without them is the hot/cold object.
     ``stage_prefill`` is the card's IQ prefill exactly when the config runs
-    WARM prefill on IQ records and the layer has WARM experts.
+    WARM prefill on IQ records and the layer has WARM experts. ``ahead`` is
+    the stage's reader under VLLM_V41_LOAD_AHEAD (every expert HOT).
     """
     ids = np.arange(NUM_EXPERTS)
     maps = tiers.slot_maps(tier)  # validates the array
@@ -1729,11 +1800,17 @@ def build_layer(
         )
     if cfg.packed is not None and (cold or warm):
         raise ValueError(f"L{layer}: packed576 requires all routed experts resident")
-    raw = torch.from_numpy(read_rank_experts(cfg.packs, layer, rank, packed=cfg.packed))
+    if ahead is not None and (cfg.packed is None or cold):
+        raise ValueError(f"L{layer}: VLLM_V41_LOAD_AHEAD reads packed576 files with every expert resident")
+    if ahead is None:
+        raw = torch.from_numpy(read_rank_experts(cfg.packs, layer, rank, packed=cfg.packed))
     # Same order of device allocations as the hot/cold build without a WARM tier.
     hot_slot = torch.from_numpy(maps.hot).to(device)
     cold_slot = torch.from_numpy(maps.cold).to(device)
-    hot_set = NativeExpertSet.from_raw(raw[hot], device, layout=cfg.layout)
+    if ahead is None:
+        hot_set = NativeExpertSet.from_raw(raw[hot], device, layout=cfg.layout)
+    else:
+        hot_set = NativeExpertSet.from_files(ahead.take(layer), device)
     if not cold:
         return NativeV41Moe(hot_set, hot_slot, max_tokens, group_plan=cfg.group_plan,
                             swiglu=cfg.swiglu, prefill_swiglu=cfg.prefill_swiglu,

@@ -23,18 +23,35 @@ MRV2 DSpark data path (#1221) and adds what the V1 proposer
 """
 
 import enum
+import math
 from collections.abc import Mapping
 from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.models.deepseek_v41 import multi_rows
+from vllm.models.deepseek_v41.draft_accept import ROWS as ACCEPT_ROWS
+from vllm.models.deepseek_v41.draft_accept import ShardAccept
+from vllm.models.deepseek_v41.draft_accept import build as build_shard_accept
+from vllm.models.deepseek_v41.draft_context import MIN_SPLIT_ROWS, RANKS, ContextShare, LastRows, keep_rows, keep_taps
+from vllm.models.deepseek_v41.live_rows import DEAD
+from vllm.models.deepseek_v41.max_coupling import MaxCoupling
+from vllm.models.deepseek_v41.tail6 import ROWS as TAIL_ROWS
+from vllm.models.deepseek_v41.tail6 import Books, Books6
+from vllm.v1 import v41_four_alike
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.spec_decode import coupled_draw
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -48,6 +65,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import _is_context_only_prefill
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.sm70_greedy_verify import greedy_verify
 from vllm.v1.worker.utils import AttentionGroup
@@ -74,8 +92,30 @@ def _language_model(model: nn.Module) -> nn.Module:
     return get_language_model() if callable(get_language_model) else model
 
 
+@dataclass(frozen=True)
+class Alone:
+    """VLLM_V41_COPY_GUESSES: a request whose step was the only one, and what keeps the laws its guesses were drawn from (sampled only)."""
+
+    slot: int
+    coupling: MaxCoupling | None
+
+
 class V41DSparkSpeculator(DSparkSpeculator):
     _speculator_name = "DSpark (DeepSeek-V4.1)"
+    # VLLM_V41_DRAFT_WINDOW_FIRST; within a step: whether it ends a prompt, the share
+    # that waits for the drafts, and what store_late_context computes.
+    _window_first_on: bool = False
+    _window_first: bool = False
+    _late_share: ContextShare | None = None
+    _late_context: tuple[list[torch.Tensor], torch.Tensor, dict[str, torch.Tensor], ContextShare] | None = None
+
+    # VLLM_V41_BOOKS6: is it on; the step whose tokens _accept_from_shards chose; its count of
+    # rejected tokens (from rejected_later until propose: the books are ours); the launch.
+    _books_on = False
+    _chosen: InputBatch | None = None
+    _chosen_alone: InputBatch | None = None  # the same for VLLM_V41_COPY_GUESSES (until chosen_alone)
+    _rejected: torch.Tensor | None = None
+    _books: Books6 | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -88,10 +128,32 @@ class V41DSparkSpeculator(DSparkSpeculator):
         # Per-round draft inputs, set by propose() for a real round:
         # (all rows greedy, [num_reqs] request state indices).
         self._round: tuple[bool, torch.Tensor, np.ndarray] | None = None
+        self._round_slots: np.ndarray | None = None  # the same requests' slots, on the host
         self._keyed_shard: Any = False  # False = not built yet
+        self._shard_accept: ShardAccept | None = None  # VLLM_V41_ACCEPT_SHARD
+        self._shard_round = False  # VLLM_V41_LIVE_ROWS: it checked this round's drafts
         self._local_check = [0, 0]
         self._paths_logged: set[str] = set()
         self._model_state: DeepseekV41ModelState | None = None
+        # VLLM_V41_DRAFT_CONTEXT_ROWS: rows of a prompt chunk the drafter keeps
+        # (None: off), and the chunk in hand between the two context hooks.
+        self._context_keep: int | None = None
+        self._prompt_rows: int | None = None
+        self._prompt_context: tuple[ContextShare, list[torch.Tensor]] | None = None
+        # VLLM_V41_TAIL6: a round's taps between the same two hooks.
+        self._round_taps: list[torch.Tensor] | None = None
+        if envs.VLLM_V41_DRAFT_FEW_ROWS:
+            # Both were sized for a prompt chunk. The embeddings hold a round's
+            # draft rows and nothing else; the target's rows need an address of
+            # their own only where a captured graph reads them (six a request).
+            queries = self.max_num_reqs * self.num_query_per_req
+            staged = max(MIN_SPLIT_ROWS, self.max_num_reqs * (self.num_speculative_steps + 1))
+            self.inputs_embeds = self.inputs_embeds[:queries].clone()
+            self.hidden_states = self.hidden_states[:staged].clone()
+            logger.info(
+                "VLLM_V41_DRAFT_FEW_ROWS=1 active (%d draft rows, %d context rows)",
+                queries, staged,
+            )
 
     def _log_path(
         self, path: str, message: str, *args: Any, warn: bool = False
@@ -154,6 +216,27 @@ class V41DSparkSpeculator(DSparkSpeculator):
         prepare = getattr(self.model, "prepare_markov_shard", None)
         if prepare is not None:
             prepare()
+        self.model.prepare_draft_tokens()
+        self.model.prepare_max_coupling(self.vllm_config.scheduler_config.max_num_seqs)
+        if self.model.max_coupling is not None and self._cut is not None:
+            # The cut weighs all five drafts before it drops some (law.py, peeks_ahead).
+            raise ValueError("VLLM_V41_MAX_COUPLING does not go with the confidence cut")
+        self.model.prepare_guess6()
+        self.model.prepare_draft_chain()
+        if envs.VLLM_V41_ONE_CHOICE and not envs.VLLM_V41_ACCEPT_SHARD:
+            raise ValueError("VLLM_V41_ONE_CHOICE needs VLLM_V41_ACCEPT_SHARD")
+        if envs.VLLM_V41_ACCEPT_TEMP and not envs.VLLM_V41_ACCEPT_SHARD:
+            raise ValueError("VLLM_V41_ACCEPT_TEMP needs VLLM_V41_ACCEPT_SHARD")
+        if envs.VLLM_V41_ACCEPT_SHARD:
+            layout = _language_model(target_model).local_vocab()
+            self._shard_accept = build_shard_accept(layout, self.device)
+        if envs.VLLM_V41_BOOKS6:
+            if not (self.model.rounds_have_a_tail and envs.VLLM_V41_ACCEPT_SHARD and envs.VLLM_V41_ACCEPT_TEMP) or self._cut is not None:
+                raise ValueError("VLLM_V41_BOOKS6 needs VLLM_V41_TAIL6, VLLM_V41_ACCEPT_SHARD, VLLM_V41_ACCEPT_TEMP and no confidence cut")
+            if envs.VLLM_V41_FOUR_ALIKE:
+                # The four cards compare the count of dropped guesses right behind the choice; here the books' launch writes it later.
+                raise ValueError("VLLM_V41_BOOKS6 does not go with VLLM_V41_FOUR_ALIKE: a round's dropped guesses are not counted yet when the four cards compare them")
+            self._books_on = True
         # The expert storage (and any planner) exists once the target loaded.
         _raise_if_verify_truncation(self.device)
 
@@ -178,6 +261,46 @@ class V41DSparkSpeculator(DSparkSpeculator):
             target_attn_groups,
         )
         self._model_state = model_state
+        self._window_first_on = envs.VLLM_V41_DRAFT_WINDOW_FIRST
+        if envs.VLLM_V41_DRAFT_CONTEXT_ROWS:
+            self._context_keep = self._context_rows_needed(kv_cache_config)
+            keep_taps(self._context_keep)
+        elif envs.VLLM_V41_TAP_ROWS:
+            raise ValueError("VLLM_V41_TAP_ROWS=1 needs VLLM_V41_DRAFT_CONTEXT_ROWS=1")
+        elif self._window_first_on:
+            raise ValueError("VLLM_V41_DRAFT_WINDOW_FIRST=1 needs VLLM_V41_DRAFT_CONTEXT_ROWS=1")
+        elif envs.VLLM_V41_PROMPT_KEYS:
+            raise ValueError("VLLM_V41_PROMPT_KEYS=1 needs VLLM_V41_DRAFT_CONTEXT_ROWS=1")
+
+    def _context_rows_needed(self, kv_cache_config: KVCacheConfig) -> int:
+        """VLLM_V41_DRAFT_CONTEXT_ROWS=1: the drafter rows before a chunk's end
+        that a request, a hit or the store can still read (draft_context.py)."""
+        if get_tensor_model_parallel_world_size() != RANKS:
+            raise ValueError(f"VLLM_V41_DRAFT_CONTEXT_ROWS needs TP{RANKS}")
+        names = set(self.model.get_draft_kv_cache_layer_names())
+        groups = kv_cache_config.kv_cache_groups
+        specs = [g.kv_cache_spec for g in groups if names & set(g.layer_names)]
+        windows = {(s.block_size, getattr(s, "sliding_window", None)) for s in specs}
+        if len(windows) != 1 or None in next(iter(windows)):
+            raise ValueError(
+                "VLLM_V41_DRAFT_CONTEXT_ROWS needs the drafter's window caches with "
+                f"one block size and one sliding window, got {sorted(windows, key=str)}"
+            )
+        ((block, window),) = windows
+        reach = int(envs.VLLM_V41_RING_REACH)
+        grain = math.lcm(*(g.kv_cache_spec.block_size for g in groups))
+        keep = keep_rows(reach, window, grain, block)
+        logger.info(
+            "VLLM_V41_DRAFT_CONTEXT_ROWS=1 active: the drafter computes the last %d "
+            "rows of a prompt chunk, a quarter on each rank (reach %d, window %d, "
+            "grain %d, block %d).",
+            keep,
+            reach,
+            window,
+            grain,
+            block,
+        )
+        return keep
 
     # ------------------------------------------------------- draft metadata
 
@@ -242,23 +365,201 @@ class V41DSparkSpeculator(DSparkSpeculator):
             causal=causal,
         )
 
+    # ------------------------------------------------ the books of a round
+
+    def rejected_later(self, input_batch: InputBatch) -> torch.Tensor | None:
+        """VLLM_V41_BOOKS6: a round of one request whose tokens this class chose."""
+        chosen, self._chosen = self._chosen, None
+        if not self._books_on or chosen is not input_batch or self._require_model_state().group_plan is not None:
+            return None
+        if input_batch.is_prefilling_np[0]:
+            raise RuntimeError("VLLM_V41_BOOKS6: guesses were checked inside a prompt")
+        self._rejected = torch.empty(1, dtype=torch.int32, device=self.device)
+        return self._rejected
+
+    def chosen_alone(self, input_batch: InputBatch) -> Alone | None:
+        """VLLM_V41_COPY_GUESSES, behind the drafts: the request whose step's tokens the one-launch choice chose, so that it checks the
+        next guesses too. None: other steps, and steps under a grammar, whose mask is made for the drafter's guesses."""
+        chosen, self._chosen_alone = self._chosen_alone, None
+        if chosen is not input_batch or input_batch.has_structured_output_reqs:
+            return None
+        slot = int(input_batch.idx_mapping_np[0])
+        sampled = self._require_model_state().temperature_np[slot] != 0.0
+        return Alone(slot, self.model.max_coupling if sampled else None)
+
+    def keep_books(self, input_batch, req_states, sampler, sampled_tokens, num_sampled, aux_hidden_states) -> bool:
+        """In one launch: post_update, the drafter's inputs, its keys of the round's rows."""
+        if self._rejected is None:
+            return False
+        if self._books is None:
+            self._books = self._open_books(req_states, sampler.penalties_state.output_bin_counts)
+        rows = input_batch.num_tokens
+        self._books(
+            [tap[:rows] for tap in aux_hidden_states],
+            input_batch.positions[:rows],
+            sampled_tokens,
+            num_sampled,
+            self._rejected,
+            int(input_batch.idx_mapping_np[0]),
+        )
+        return True
+
+    def _open_books(self, req_states: Any, bins: torch.Tensor) -> Books6:
+        tables, queries, inputs = self.block_tables, self._require_query_slot_mappings(), self.input_buffers
+        assert self._layer_group_idx is not None and self.model.model.tail is not None
+        groups = [self.draft_kv_cache_group_ids[i] for i in self._layer_group_idx]
+        caches = [layer.attn.window_cache.kv_cache for layer in self.model.model.layers]
+        if tables.cp_size != 1 or self.num_query_per_req != 5 or any(
+            c.shape[1] != tables.kernel_block_sizes[g] for c, g in zip(caches, groups, strict=True)
+        ):
+            raise ValueError("VLLM_V41_BOOKS6 needs five draft rows, no context parallelism, and pages of a block")
+        books = Books(
+            tables=[tables.input_block_tables[g] for g in groups],
+            maps=[queries[g] for g in groups],
+            last=req_states.last_sampled_tokens,
+            total=req_states.total_len.gpu,
+            all=req_states.all_token_ids.gpu,
+            bins=bins,
+            computed=req_states.num_computed_tokens.gpu,
+            ids=inputs.input_ids,
+            at=inputs.positions,
+            predicted=self.sample_pos,
+            ends=inputs.seq_lens,
+            noise=self.parallel_drafting_token_id,
+            most=self.max_model_len,
+        )
+        logger.info("VLLM_V41_BOOKS6=1 active: a round's books, the drafter's inputs and its keys in one launch")
+        return Books6(self.model.model.tail, books, caches)
+
     # --------------------------------------------------------------- drafts
 
     def propose(self, input_batch: InputBatch, *args: Any, **kwargs: Any):
         self._round = None
+        turned, self._rejected = self._rejected is not None, None
+        if self._late_context is not None:
+            raise RuntimeError("V4.1 draft context: the rows before the last prompt's window were never computed")
         if not kwargs.get("dummy_run", False) and not kwargs.get("is_profile", False):
             state = self._require_model_state()
             num_reqs = input_batch.num_reqs
-            temperature = state.temperature_np[input_batch.idx_mapping_np[:num_reqs]]
+            self._round_slots = input_batch.idx_mapping_np[:num_reqs]
+            temperature = state.temperature_np[self._round_slots]
             self._round = (
                 bool(np.all(temperature == 0.0)),
                 input_batch.idx_mapping[:num_reqs],
                 temperature == 0.0,
             )
+            if self._context_keep is not None and num_reqs == 1:
+                self._prompt_rows = input_batch.num_tokens
+                if self._window_first_on and self._prompt_rows > TAIL_ROWS:  # not a round
+                    self._window_first = not _is_context_only_prefill(input_batch)
         try:
+            if turned:
+                return self._draft_behind_the_books(input_batch)
             return super().propose(input_batch, *args, **kwargs)
         finally:
             self._round = None
+            self._prompt_rows = None
+            self._prompt_context = None
+            self._window_first = False
+            self._late_share = None
+            self._round_taps = None
+
+    def _draft_behind_the_books(self, input_batch: InputBatch) -> torch.Tensor:
+        """VLLM_V41_BOOKS6: ``propose`` from the query on; what comes before it there is done."""
+        steps = self.draft_block
+        self.draft_max_seq_len = min(int(input_batch.seq_lens_cpu_upper_bound[0]) + steps, self.max_model_len)
+        metadata: dict[str, Any] = {}
+        if self.model.query_graph is None or self.model.query_graph.graph is None:
+            metadata = self._build_draft_attn_metadata(
+                num_reqs=1,
+                num_reqs_padded=1,
+                num_tokens_padded=steps,
+                seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
+                step=steps,
+                causal=self._group_causal,
+            )
+        self._generate_draft(1, steps, metadata, None, None)
+        return self.draft_tokens[:1]
+
+    def _run_model(self, num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cudagraph_runtime_mode=CUDAGraphMode.NONE):
+        """VLLM_V41_BOOKS6: one request's draft rows go in as tokens: the kernel of
+        tail6.py embeds them inside the graph. A round behind its books finds every
+        input of the captured graph written in place and only replays it."""
+        if not self._books_on or num_tokens != self.draft_block or self._group() is not None or attn_metadata is None:
+            return super()._run_model(num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cudagraph_runtime_mode)
+        if not attn_metadata:
+            return self.model.query_graph.again()
+        with set_forward_context(
+            attn_metadata,
+            self.vllm_config,
+            num_tokens=num_tokens,
+            cudagraph_runtime_mode=cudagraph_runtime_mode,
+            num_tokens_across_dp=num_tokens_across_dp,
+            slot_mapping=slot_mappings,
+            batch_descriptor=BatchDescriptor(num_tokens=num_tokens),
+        ):
+            return self.model(
+                input_ids=self.input_buffers.input_ids[:num_tokens],
+                positions=self.input_buffers.positions[:num_tokens],
+                inputs_embeds=None,
+            )
+
+    def _stage_target_hidden(self, hidden: torch.Tensor) -> torch.Tensor:
+        if len(hidden) > len(self.hidden_states):
+            # VLLM_V41_DRAFT_FEW_ROWS. A chunk's keys are made by eager work on
+            # the rows themselves: no graph reads them, so no address matters.
+            return hidden
+        return super()._stage_target_hidden(hidden)
+
+    def store_late_context(self) -> None:
+        """VLLM_V41_DRAFT_WINDOW_FIRST: the prompt rows before the drafter's
+        window. The runner calls it once the drafts are on their way and before
+        anything copies the drafter's pages; without a late part it does nothing."""
+        if self._late_context is None:
+            return
+        (taps, positions, by_layer, share), self._late_context = self._late_context, None
+        self.model.store_prompt_context(taps, positions, by_layer, share)
+
+    def _combine_aux_hidden_states(self, aux_hidden_states: list[torch.Tensor]):
+        """A long prompt chunk with VLLM_V41_DRAFT_CONTEXT_ROWS: the projection
+        waits for _precompute_context_kv, where the slots are known. The rows
+        handed back are NaN: nothing else may read this chunk's projection.
+        VLLM_V41_TAIL6: a round of at most six rows the same way."""
+        rows = len(aux_hidden_states[0])
+        if self.model.rounds_have_a_tail and rows <= TAIL_ROWS and self._group() is None:
+            self._round_taps = aux_hidden_states
+            return self.hidden_states.new_full((1, 1), math.nan).expand(rows, self.hidden_states.shape[1])
+        if self._prompt_rows is None or self._group() is not None:
+            return super()._combine_aux_hidden_states(self._whole_taps(aux_hidden_states))
+        assert self._context_keep is not None
+        rank = get_tensor_model_parallel_rank()
+        share = ContextShare.plan(self._prompt_rows, self._context_keep, rank)
+        if self.model.prompts_have_one_matrix:  # so quick that the window need not go first
+            share = ContextShare.whole(self._prompt_rows, self._context_keep)
+        elif self._window_first and (parts := ContextShare.window_first(self._prompt_rows, self._context_keep, rank)):
+            share, self._late_share = parts
+            self._log_path(
+                "window first",
+                "VLLM_V41_DRAFT_WINDOW_FIRST=1 active: a prompt's last %d rows, its drafts, then the %d rows before.",
+                share.rows,
+                self._late_share.rows,
+            )
+        if share is None:
+            return super()._combine_aux_hidden_states(aux_hidden_states)
+        if any(len(tap) != share.tokens for tap in aux_hidden_states):
+            raise RuntimeError(
+                f"V4.1 draft context: taps of {[len(t) for t in aux_hidden_states]} "
+                f"rows for a chunk of {share.tokens}"
+            )
+        self._prompt_context = (share, aux_hidden_states)
+        nan = self.hidden_states.new_full((1, 1), math.nan)
+        return nan.expand(share.tokens, self.hidden_states.shape[1])
+
+    def _whole_taps(self, taps: "list[torch.Tensor | LastRows]") -> list[torch.Tensor]:
+        """VLLM_V41_TAP_ROWS: a trial run at start wants every row and reads none of the drafts."""
+        if self._round is not None and any(isinstance(tap, LastRows) for tap in taps):
+            raise RuntimeError("V4.1 draft context: a real step wants rows of the taps that were not kept")
+        return [tap.for_a_trial() if isinstance(tap, LastRows) else tap for tap in taps]
 
     def _group(self) -> "StepPlan | None":
         """This round's multi-request plan (VLLM_V41_MULTI_ROWS), or None."""
@@ -272,6 +573,21 @@ class V41DSparkSpeculator(DSparkSpeculator):
         return self._group() is not None
 
     def _precompute_context_kv(self, hidden_states, positions, slots) -> None:
+        if self._round_taps is not None:
+            by_layer = self._slots_by_layer(slots)
+            if by_layer is not None:  # a dummy run has no slots and leaves no keys
+                taps = [tap[: len(positions)] for tap in self._round_taps]
+                self.model.store_round_context(taps, positions, by_layer)
+            return
+        if self._prompt_context is not None:
+            share, taps = self._prompt_context
+            by_layer = self._slots_by_layer(slots)
+            if by_layer is None:
+                raise RuntimeError("V4.1 draft context: a real chunk without slots")
+            self.model.store_prompt_context(taps, positions, by_layer, share)
+            if self._late_share is not None:
+                self._late_context = (taps, positions, by_layer, self._late_share)
+            return
         plan = self._group()
         if plan is None or slots is None:
             super()._precompute_context_kv(hidden_states, positions, slots)
@@ -337,7 +653,8 @@ class V41DSparkSpeculator(DSparkSpeculator):
             )
         steps = self.draft_block
         num_sample = num_reqs * steps
-        sample_hidden = head_hidden[self.sample_indices[:num_sample]]
+        # One request's rows are all of them, in order.
+        sample_hidden = head_hidden if self._books_on and num_reqs == 1 else head_hidden[self.sample_indices[:num_sample]]
         # Anchors from the persistent query buffer (V1: self.input_ids[:1]).
         if num_reqs == 1:
             anchor = self.input_buffers.input_ids[:1]
@@ -363,6 +680,10 @@ class V41DSparkSpeculator(DSparkSpeculator):
                 )
                 for i in range(num_reqs)
             )
+        if envs.VLLM_V41_LIVE_ROWS and not {*paths} <= {DraftPath.GREEDY_GRAPH, DraftPath.COUPLED_SHARD}:
+            # Only the picks kernel keeps the dead id out of its guesses.
+            drafts = self.draft_tokens[:num_reqs, :steps]
+            drafts.masked_fill_(drafts == DEAD, 0)
         if self._cut is not None:
             # The confidence cut of every request of
             # the round, from the drafts its path selected. Eager, like this round; reads the drafts only.
@@ -400,13 +721,25 @@ class V41DSparkSpeculator(DSparkSpeculator):
         # token's output position P (V1: proposer positions + 1), the same
         # position the target verifies the token at.
         coupled: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-        if self._coupled_drafts(all_greedy):
+        if self._books_on and num_reqs == 1 and self._coupled_drafts(all_greedy):
+            # VLLM_V41_BOOKS6: the same three without a launch each.
+            state = self._require_model_state()
+            slot = int(self._round_slots[first])
+            coupled = (
+                self._shard_accept.on_card(float(state.temperature_np[slot])),
+                state.keys_gpu[slot : slot + 1],
+                self.sample_pos[rows].view(1, steps),
+            )
+        elif self._coupled_drafts(all_greedy):
             coupled = (
                 self.temperature[idx_mapping].to(torch.float32),
                 self._require_model_state().keys_gpu[idx_mapping],
                 self.sample_pos[rows].view(num_reqs, steps),
             )
 
+        if envs.VLLM_V41_LIVE_ROWS:
+            self.model.weigh_draft_rows(num_reqs == 1 and self._shard_round)
+            self._shard_round = False
         if num_reqs == 1 and all_greedy and self.draft_logits is None:
             tokens = self.model.greedy_draft_tokens(sample_hidden, anchor)
             if tokens is not None:
@@ -426,6 +759,10 @@ class V41DSparkSpeculator(DSparkSpeculator):
         if coupled is not None:
             if num_reqs == 1:
                 temperature, keys, positions = coupled
+                if self.model.max_coupling is not None:
+                    assert self._round_slots is not None
+                    slot = int(self._round_slots[first])
+                    self.model.max_coupling.select(slot, int(self._require_model_state().keys_np[slot]))
                 tokens = self.model.coupled_shard_draft_tokens(
                     sample_hidden, anchor, temperature, keys, positions[0]
                 )
@@ -518,6 +855,18 @@ class V41DSparkSpeculator(DSparkSpeculator):
         own keyed samples whatever the drafts were. None (the regular
         rejection sampler) for anything the keyed path does not reproduce."""
         del allow_graph
+        if envs.VLLM_V41_ACCEPT_SHARD:
+            output = self._accept_from_shards(
+                model, rejection_sampler, hidden_states, input_batch, grammar_output
+            )
+            if output is not None:
+                # The next check must take this path too: only it knows a dead draft.
+                self._shard_round = not input_batch.has_structured_output_reqs
+                self._chosen = self._chosen_alone = input_batch
+                return output
+        if self.model.max_coupling is not None and input_batch.num_reqs == 1:
+            slot = int(input_batch.idx_mapping_np[0])
+            self.model.max_coupling.checked_elsewhere(slot, int(self._require_model_state().keys_np[slot]))
         reason = self._keyed_verify_fallback(
             rejection_sampler, hidden_states, input_batch, grammar_output
         )
@@ -600,15 +949,115 @@ class V41DSparkSpeculator(DSparkSpeculator):
             num_sampled=num_sampled,
         )
 
+    def _accept_from_shards(
+        self,
+        model: nn.Module,
+        rejection_sampler: Any,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        grammar_output: Any,
+    ) -> SamplerOutput | None:
+        """VLLM_V41_ACCEPT_SHARD: one launch for a single request's round, greedy
+        or sampled at plain temperature. None for every other step: it takes
+        the path it took before. Host reads only, the same on every rank.
+
+        VLLM_V41_ONE_CHOICE: also for a request that wants log-probabilities.
+        On the path before, each card chooses from its own gathered copy of the
+        logits and nothing compares the four choices; once one card's
+        differed and the first stage's Engram reader refused the round. Here the
+        four cards choose together and the gathered copy only fills the report."""
+        rows = hidden_states.shape[0]
+        if input_batch.num_reqs != 1 or rows > ACCEPT_ROWS:
+            return None
+        if input_batch.num_tokens != rows:  # a prompt chunk's end: rows are picked by index
+            return None
+        sampler = None if rejection_sampler is None else rejection_sampler.sampler
+        # Log-probabilities after the sampler's processing need its own tensors.
+        reported = (
+            envs.VLLM_V41_ONE_CHOICE
+            and sampler is not None
+            and sampler.logprobs_mode == "raw_logprobs"
+        )
+        reason = self._keyed_verify_fallback(
+            rejection_sampler, hidden_states, input_batch, grammar_output,
+            greedy=True, reported=reported,
+        )
+        if reason is not None:
+            return None
+        slot = int(input_batch.idx_mapping_np[0])
+        states = sampler.sampling_states
+        if states.temperature.np[slot] != 0.0 and (
+            coupled_draw.TRACE
+            or states.top_k.np[slot] != states.vocab_size
+            or states.top_p.np[slot] != 1.0
+            or states.min_p.np[slot] != 0.0
+        ):
+            return None
+        if self._shard_accept is None:
+            raise RuntimeError("VLLM_V41_ACCEPT_SHARD: load_model did not build the kernel")
+        accept = self._shard_accept
+        # Before the choice: a collective, and the choice does not depend on it.
+        wanted = reported and self._wants_logprobs(sampler, input_batch.idx_mapping_np[:1])
+        gathered = v41_four_alike.see_scores(model.compute_logits(hidden_states)) if wanted else None
+
+        def output(tokens: torch.Tensor, kept: torch.Tensor) -> SamplerOutput:
+            return SamplerOutput(
+                sampled_token_ids=tokens,
+                logprobs_tensors=None if gathered is None else rejection_sampler._get_logprobs_tensors(
+                    input_batch, tokens, kept, gathered
+                ),
+                num_nans=None,
+                num_sampled=kept,
+            )
+
+        temperature = (
+            accept.on_card(float(states.temperature.np[slot]))
+            if envs.VLLM_V41_ACCEPT_TEMP
+            else states.temperature.gpu[slot : slot + 1]
+        )
+        coupling = None if input_batch.copied else self.model.max_coupling
+        if coupling is not None and states.temperature.np[slot] != 0.0:
+            tokens, kept = coupling.check(
+                model.local_logits(hidden_states, accept.count),
+                slot,
+                temperature,
+                self._require_model_state().keys_gpu[slot : slot + 1],
+                input_batch.positions[:rows],
+                input_batch.input_ids[:rows],
+                rejection_sampler.num_speculative_steps + 1,
+            )
+            return output(tokens, kept)
+        tokens, kept = accept(
+            model.local_logits(hidden_states, accept.count),
+            temperature,
+            self._require_model_state().keys_gpu[slot : slot + 1],
+            input_batch.positions[:rows],
+            input_batch.input_ids[:rows],
+            rejection_sampler.num_speculative_steps + 1,
+            DEAD if envs.VLLM_V41_LIVE_ROWS else -1,
+        )
+        return output(tokens, kept)
+
+    @staticmethod
+    def _wants_logprobs(sampler: Any, idx_np: np.ndarray) -> bool:
+        return (
+            sampler.sampling_states.max_num_logprobs(idx_np) != NO_LOGPROBS
+            or sampler.logprob_token_ids_state.max_num_token_ids(idx_np) != 0
+        )
+
     def _keyed_verify_fallback(
         self,
         rejection_sampler: Any,
         hidden_states: torch.Tensor,
         input_batch: InputBatch,
         grammar_output: Any,
+        *,
+        greedy: bool = False,
+        reported: bool = False,
     ) -> str | None:
         """Why this step takes the regular rejection sampler; None when the
-        keyed path gives the exact output distribution. The checks mirror
+        keyed path gives the exact output distribution. ``reported``: the
+        caller fills in the log-probabilities itself. The checks mirror
         the V1 gate (v1/sample/rejection_sampler._coupled_sampling_enabled)
         on MRV2's sampler states; all are host reads, no sync."""
         if not coupled_draw.ENABLED:
@@ -625,11 +1074,11 @@ class V41DSparkSpeculator(DSparkSpeculator):
         if sampler.compute_nans:
             return "compute_nans"
         idx_np = input_batch.idx_mapping_np[: input_batch.num_reqs]
-        if np.all(sampler.sampling_states.temperature.np[idx_np] == 0.0):
+        if not greedy and np.all(sampler.sampling_states.temperature.np[idx_np] == 0.0):
             return "all_greedy"
-        if sampler.sampling_states.max_num_logprobs(idx_np) != NO_LOGPROBS:
+        if not reported and sampler.sampling_states.max_num_logprobs(idx_np) != NO_LOGPROBS:
             return "logprobs"
-        if sampler.logprob_token_ids_state.max_num_token_ids(idx_np) != 0:
+        if not reported and sampler.logprob_token_ids_state.max_num_token_ids(idx_np) != 0:
             return "logprob_token_ids"
         if np.any(sampler.logit_bias_state.use_logit_bias[idx_np]):
             return "logit_bias"

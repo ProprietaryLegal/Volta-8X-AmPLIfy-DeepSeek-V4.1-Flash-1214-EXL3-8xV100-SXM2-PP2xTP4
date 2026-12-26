@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import enum
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 import numpy as np
 import torch
@@ -114,6 +116,9 @@ class InputBatch:
     is_incomplete_prefilling_np: np.ndarray | None = None
     # Dummy profiling and graph-capture inputs must never write KV slots.
     is_dummy_batch: bool = False
+    # VLLM_V41_SHADOW: the guesses of this round were copied from the text. The
+    # drafter did not draw them, so nothing may be concluded from its odds.
+    copied: bool = False
     # Context bound a context-bucket graph is captured at; the attention
     # metadata is built for this length instead of the model's maximum.
     capture_context_len: int | None = None
@@ -403,7 +408,9 @@ def combine_sampled_and_draft_tokens(
     draft_tokens: torch.Tensor,
     cu_num_logits: torch.Tensor,
     num_logits: int,
+    later: list[Callable[[], None]] | None = None,
 ) -> torch.Tensor:
+    """``later``: the launch is put there instead; what it writes is returned all the same."""
     # use idx_mapping.shape[0] for actual request count
     num_reqs = idx_mapping.shape[0]
     num_speculative_steps = draft_tokens.shape[-1]
@@ -413,7 +420,8 @@ def combine_sampled_and_draft_tokens(
         dtype=torch.int64,
         device=input_ids.device,
     )
-    _combine_sampled_and_draft_tokens_kernel[(num_reqs,)](
+    launch = partial(
+        _combine_sampled_and_draft_tokens_kernel[(num_reqs,)],
         input_ids,
         idx_mapping,
         last_sampled_tokens,
@@ -428,6 +436,10 @@ def combine_sampled_and_draft_tokens(
         # in addition to all draft tokens.
         BLOCK_SIZE=triton.next_power_of_2(num_speculative_steps + 1),
     )
+    if later is None:
+        launch()
+    else:
+        later.append(launch)
     return logits_indices
 
 

@@ -9,6 +9,7 @@ import torch
 import vllm.envs as envs
 from vllm.models.deepseek_v4.common.ops.sparse_prefill_bmm import attend_gathered_keys
 from vllm.models.deepseek_v41 import prefill_fused_attn as _prefill_fused
+from vllm.models.deepseek_v41 import index_blocks, run_ahead
 from vllm.triton_utils import tl, triton
 
 
@@ -920,6 +921,26 @@ if _SCORE_PUSH6:
     from vllm.model_executor.kernels import v41decode
 
     v41decode.load()
+_INDEX_OWN6 = envs.VLLM_V41_INDEX_OWN6
+if _INDEX_OWN6:
+    # Its scores are SCORE_PUSH6's and its choice INDEX_SELECT's: what those need, it needs.
+    if not (_SCORE_PUSH6 and envs.VLLM_V41_INDEX_SELECT):
+        raise ValueError("VLLM_V41_INDEX_OWN6 requires SCORE_PUSH6 and INDEX_SELECT")
+    from vllm.model_executor.kernels import v41index_bind
+
+    v41index_bind._library()  # a missing or changed library stops the boot
+if envs.VLLM_V41_SEEK6:
+    if not _INDEX_OWN6:
+        raise ValueError("VLLM_V41_SEEK6 requires INDEX_OWN6")
+    from vllm.model_executor.kernels import v41seek6_bind
+
+    v41seek6_bind.library()
+if envs.VLLM_V41_BEST6:
+    if not _INDEX_OWN6:
+        raise ValueError("VLLM_V41_BEST6 requires INDEX_OWN6")
+    from vllm.model_executor.kernels import v41best6_bind
+
+    v41best6_bind.library()
 
 
 _CUDA_INDEX = {}
@@ -967,12 +988,15 @@ def select_packed_positions(
     *,
     top_k=512,
     bank=None,
+    limit=None,
 ):
     """select_compressed_positions over packed, position-addressed index keys.
 
     bank: the store's V41IndexBank (VLLM_V41_INDEX_REDUCE=1) or None. With a
     bank, decode scores are written into this rank's bank slot and reduced
     over the live prefix by _index_reduce_live instead of all_reduce.
+    limit: what this layer has to do with the candidate blocks
+    (index_blocks.Limit, VLLM_V41_INDEX_BLOCKS) or None.
     """
     from vllm.models.deepseek_v41.index_topk import index_topk
 
@@ -993,6 +1017,15 @@ def select_packed_positions(
                 tokens, keys.shape[0], dtype=torch.float16, device=q.device
             )
         push = _SCORE_PUSH6 and live and tokens == 6 and heads == 8
+        if _INDEX_OWN6 and push and top_k == 512:
+            if limit is not None and not limit.makes:
+                return limit.pools.round(
+                    q.reshape(48, 128).contiguous(), weights.reshape(48).contiguous(), keys, positions, index_tiled._tc_counters(q, heads)
+                )
+            result = index_tiled.own6(bank, q, weights, keys, positions, valid_tokens, ratio)
+            if limit is not None:
+                limit.pools.choose_round(positions, valid_tokens, keys.shape[0])
+            return result
         if push:
             scores = index_tiled.push6(bank, q, weights, keys, positions, ratio)
         elif _INDEX_TILED:
@@ -1041,6 +1074,11 @@ def select_packed_positions(
                 scores = _index_reduce_live(bank, scores, positions, ratio, keys.shape[0])
             else:
                 scores = all_reduce(scores)
+        if limit is not None:
+            if limit.makes:
+                limit.pools.choose_few(scores, positions, valid_tokens)
+            else:
+                limit.pools.close(scores, positions, valid_tokens)
         result = torch.empty(tokens, top_k, dtype=torch.int32, device=q.device)
         if keys.shape[0] > 16384:
             from vllm.models.deepseek_v41.index_topk import index_topk_parallel
@@ -1053,18 +1091,42 @@ def select_packed_positions(
     if _INDEX_TILED and index_tiled._TC:
         # VLLM_V41_INDEX_TC: a prompt step is where Python runs; read the decode scorer's counters here.
         index_tiled.tc_report()
-    end = int(positions[-1].item() + 1) // ratio
+    wide = False
+    if limit is not None and not limit.makes:
+        pools = limit.pools.made(positions)
+        if isinstance(pools, index_blocks.Pools):
+            return limit.pools.prompt(pools, q, weights, keys, index_topk)
+    end = run_ahead.end_position(positions) // ratio
+    if limit is not None and limit.makes:
+        wide = end > index_blocks.SLOTS
+        if not wide:
+            limit.pools.choose_everything(positions)
     # At least top_k rows: a fixed result width (no per-length recompiles).
-    fp16 = torch.empty(max(end, top_k), 128, dtype=torch.float16, device=q.device)
-    _unpack_index_keys[(triton.cdiv(fp16.shape[0], 64),)](
-        keys, positions, fp16, fp16.shape[0], positions.numel(), RATIO=ratio, BN=64
-    )
+    width, table = max(end, top_k), None
+    if envs.VLLM_V41_INDEX_PACKED:
+        from vllm.model_executor.kernels import v41_index_push
+
+        push = v41_index_push.active()
+        if push is not None and push.packed is not None and push.packed.takes(keys, width):
+            table = keys[:width]
+    if table is None:
+        table = torch.empty(width, 128, dtype=torch.float16, device=q.device)
+        _unpack_index_keys[(triton.cdiv(width, 64),)](
+            keys, positions, table, width, positions.numel(), RATIO=ratio, BN=64
+        )
+    if wide:
+        result = _select_fused(
+            q, weights, table, end, positions, valid_tokens, ratio, all_reduce, top_k,
+            pools=limit.pools,
+        )
+        del table
+        return limit.pools.choose_prompt(positions, result)
     if _INDEX_FUSE is not None:
         return _select_fused(
-            q, weights, fp16, end, positions, valid_tokens, ratio, all_reduce, top_k
+            q, weights, table, end, positions, valid_tokens, ratio, all_reduce, top_k
         )
     return select_compressed_positions(
-        q, weights, fp16, positions, valid_tokens, ratio, all_reduce, top_k=top_k
+        q, weights, table, positions, valid_tokens, ratio, all_reduce, top_k=top_k
     )
 
 
@@ -1106,15 +1168,29 @@ def _score_prefill(
 
 
 def _select_fused(
-    q, weights, keys, live, positions, valid_tokens, ratio, all_reduce, top_k
+    q, weights, keys, live, positions, valid_tokens, ratio, all_reduce, top_k, pools=None
 ):
-    """Prefill: index_fuse.select with today's all-reduce tile."""
-    from vllm.models.deepseek_v41.index_topk import index_topk
+    """Prefill: index_fuse.select with today's all-reduce tile.
+
+    pools: each row's candidate blocks are chosen from the same scores (index_blocks.IndexBlocks).
+    """
+    from vllm.model_executor.kernels import v41_index_push
+    from vllm.models.deepseek_v41.index_topk import index_topk, index_topk_few
 
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("VLLM_V41_INDEX_FUSE is an eager prefill path")
     tile = index_fuse.today_tile(_INDEX_TILE_BYTES, q.shape[1], keys.shape[0])
     overlap = _index_overlap(q, tile)
+    pick = index_topk_few if envs.VLLM_V41_INDEX_TWO else index_topk
+    push = v41_index_push.active() if _INDEX_FUSE.name == "ilp4" else None
+    today = scorer = _score_prefill if (_SCORE_PREFILL or _SCORE_PAIRS) else _INDEX_FUSE.scorer
+    if keys.dtype == torch.uint8:  # VLLM_V41_INDEX_PACKED
+        scorer = push.packed.score
+
+        def today(out, q, weights, keys, live, score=today):
+            last = torch.tensor([live - 1], device=keys.device)
+            score(out, q, weights, unpack_index_keys(keys, last), live)
+
     return index_fuse.select(
         q,
         weights,
@@ -1127,10 +1203,15 @@ def _select_fused(
         top_k=top_k,
         tile=tile,
         budget=_INDEX_FUSE.budget,
-        scorer=_score_prefill if (_SCORE_PREFILL or _SCORE_PAIRS) else _INDEX_FUSE.scorer,
-        index_topk=index_topk,
+        scorer=scorer,
+        today_scorer=today,
+        index_topk=pick,
+        picking=None if pools is None else pools.picking,
+        spare=0 if pools is None else index_blocks.SPARE,
         side=_on_side_stream if overlap else None,
         join=(lambda: _join_side_stream(q.device)) if overlap else None,
+        # Its scorer adds the heads in the ilp4 order only.
+        push=push,
     )
 
 
@@ -1342,11 +1423,16 @@ def attend_paged_latents(
     window_ring=None,
     window_values=None,
     packed=None,
+    floor=0,
+    over_query=False,
 ):
     """Gather each query's window and selected compressed rows, then use HMMA.
 
     packed: (store, source) - compressed rows come from the packed KV store:
     its selected-row buffer in decode, its hot ring + staging in prefill.
+    floor (VLLM_V41_LAST_ROWS): window rows at positions below it are dead.
+    over_query: the caller is done with q; the answer is written over it (the
+    ring's two paths; the block cache's makes its own).
     """
     ring = window_ring is not None
     if not ring:
@@ -1383,6 +1469,12 @@ def attend_paged_latents(
             ratio=ratio,
             topk=topk,
             packed=packed,
+            floor=floor,
+            over_query=over_query,
+        )
+    if floor:
+        raise ValueError(
+            f"V4.1 attention of {q.shape[0]} rows cannot leave out the window rows before {floor}"
         )
     if (
         packed is None
@@ -1407,7 +1499,7 @@ def attend_paged_latents(
             window_ring,
             window_values,
         )
-    result = torch.empty_like(q)
+    result = q if over_query else torch.empty_like(q)
     if (
         _TILE_KV6
         and q.shape == (6, 16, 512)

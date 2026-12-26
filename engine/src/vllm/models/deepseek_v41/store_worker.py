@@ -16,7 +16,8 @@
   after restore_prefix.
 - ``after_forward`` (model state ``_ring_forward``): a Save or SkipSave in
   exactly the steps whose forward ends a prompt on this worker, else
-  RuntimeError; the dump's save event.
+  RuntimeError; the dump's save event. With VLLM_V41_STORE_MARKS a MarkSaveOp
+  comes with a forward that does not end the prompt (``_save_mark``).
 - ``after_draft`` (the runner's sample_tokens, after speculator.propose): on
   the stage with the drafter's page layers, the drafter writes their rows of
   the forward only then, so a save's drafter pages are copied, and the dump's
@@ -49,6 +50,8 @@ from vllm.v1.core.sched.v41_store import (
     DropOp,
     Geometry,
     HeadSpan,
+    MarkRestoreOp,
+    MarkSaveOp,
     RestoreOp,
     SaveOp,
     SkipSaveOp,
@@ -109,6 +112,8 @@ class SlotsView(Protocol):
     def slot_state(self, slot: int, block_ids: Mapping[str, Sequence[int]]) -> SlotState: ...
 
     def ring_snapshot(self, slot: int) -> torch.Tensor: ...
+
+    def rings_on_host(self, slot: int) -> torch.Tensor: ...
 
     def diagnostics(self, slot: int) -> Mapping[str, torch.Tensor]: ...
 
@@ -233,9 +238,12 @@ class StoreWorker:
         op = self.restores.get(req_id)
         if op is None:
             return False
-        if op.at % self.grain:
+        if isinstance(op, MarkRestoreOp):
+            track.start_mark(op.at, op.ring_lo)
+        elif op.at % self.grain:
             raise RuntimeError(f"{STORE_KNOB}: store start {op.at}, this worker's grain {self.grain}")
-        track.start_store(op.at, op.ring_lo, op.prompt_end)
+        else:
+            track.start_store(op.at, op.ring_lo, op.prompt_end)
         assert self.store is not None
         began = time.perf_counter()
         self.store.restore(op, slot, self.slots.slot_state(slot, self._block_ids(req_id)))
@@ -262,6 +270,9 @@ class StoreWorker:
     ) -> None:
         op, self.pending = self.pending, None
         saved = False
+        if isinstance(op, MarkSaveOp):
+            self._save_mark(op, slot, req_id, ended, forward_start)
+            return
         if self.store is not None and not self.warmup:
             if ended != (op is not None):
                 raise RuntimeError(
@@ -299,6 +310,28 @@ class StoreWorker:
                                            self.dump is not None)
         elif self.dump is not None:
             self._dump_save(req_id, slot, prompt_end, forward_start)
+
+    def _save_mark(
+        self, op: MarkSaveOp, slot: int, req_id: str, ended: bool, forward_start: int
+    ) -> None:
+        """VLLM_V41_STORE_MARKS: a chunk of a cold read ended at the edge
+        ``op.prompt_end``; the slot is saved as it stands, its live rings too."""
+        if self.store is None or ended or (op.slot, op.forward_start) != (slot, forward_start):
+            raise RuntimeError(
+                f"{STORE_KNOB}: a mark of slot {op.slot} at {op.prompt_end}, forward from "
+                f"{op.forward_start}; this worker: slot {slot}, forward from {forward_start}, "
+                f"prompt {'ended' if ended else 'goes on'}"
+            )
+        ids = self._block_ids(req_id)
+        began = time.perf_counter()
+        self.store.save(op, slot, self.slots.slot_state(slot, ids), self.slots.rings_on_host(slot))
+        logger.info(
+            "%s mark: worker s%dr%d request %s slot %d at %d new_chunks %d inherited %d "
+            "sync_ms %.3f", STORE_KNOB, self.stage, self.rank, req_id, slot, op.prompt_end,
+            len(op.new), len(op.inherited), (time.perf_counter() - began) * 1e3,
+        )
+        if self.geometry.stages[self.stage].draft_layers:
+            self.awaiting = AwaitDraft(req_id, slot, op.prompt_end, forward_start, True, False)
 
     # -- after the drafter (the runner's sample_tokens) -----------------------------
     def after_draft(self) -> None:
@@ -384,6 +417,9 @@ class ModelSlotsView:
 
     def ring_snapshot(self, slot: int) -> torch.Tensor:
         return self.slots.ring_snapshot(slot)
+
+    def rings_on_host(self, slot: int) -> torch.Tensor:
+        return self.slots.rings_on_host(slot)
 
     def diagnostics(self, slot: int) -> Mapping[str, torch.Tensor]:
         return {f"diag.{k}": v for k, v in self.slots.diag_values(slot).items()}

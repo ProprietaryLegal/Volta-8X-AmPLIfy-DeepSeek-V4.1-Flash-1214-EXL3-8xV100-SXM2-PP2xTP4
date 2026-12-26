@@ -544,7 +544,7 @@ class GGUFNativeMoEMethod(FusedMoEMethodBase):
             # Concurrent MTP verification batches (up to 8 x 5 rows) stay on
             # the graph-capturable decode path in pieces of at most 20 rows,
             # which bounds the routed ids one cache resolution admits.
-            # A V4.1 multi-request step (KCAMP1106 K1, <= 24 rows) is one
+            # A V4.1 multi-request step (<= 24 rows) is one
             # piece: the expert op plans each request on its own rows.
             piece = 20
             if self.is_v41 and multi_rows.current() is not None:

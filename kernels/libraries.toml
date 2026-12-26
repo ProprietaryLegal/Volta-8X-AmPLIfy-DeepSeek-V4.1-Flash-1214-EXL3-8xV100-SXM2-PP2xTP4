@@ -1,10 +1,12 @@
 # Every library the server loads beside the engine's own (those are built with the engine by its setup.py).
 # at: folder of the sources here. to: where the engine looks for it, below site-packages; or bench/, the folder scripts/engine_env.sh names to the engine.
-# build: nvcc (a plain library) or torch (a torch extension, through torch.utils.cpp_extension). cuda: 12.8 unless it names another,
-# the release that compiled the library we ran; another release makes other machine code. spills: why a kernel that keeps registers in memory is accepted.
+# build: nvcc (a plain library), torch (a torch extension, through torch.utils.cpp_extension), g++ (no card). cuda: 12.8 unless it names another,
+# the release that compiled the library we ran; another release makes other machine code. include: @kernels, @engine, @site are this folder, the engine's
+# source and the environment's packages. spills: why a kernel that keeps registers in memory is accepted.
+# halve: kernels whose compiled multiplies lose the steps of four rows that are always empty (halve.py proves that nothing else changes).
 # digest: the loader compares the library with a sha256 written beside it.
 
-# The routed experts. The four exl3 libraries lie in one folder: the engine finds the other three beside exl3-sm70.so.
+# The routed experts in EXL3 and beside them those in the model's own format. All of them lie in one folder: the engine finds the others beside exl3-sm70.so.
 
 [library.exl3-sm70]
 cuda = "12.4"
@@ -43,7 +45,406 @@ sources = ["shared4k.cu"]
 include = ["@site/tilelang/3rdparty/cutlass/include"]  # NVIDIA CUTLASS, as the tilelang package brings it
 cuda_flags = ["-std=c++17", "-O3", "-arch=sm_70", "-lineinfo", "-Xptxas=-v,-warn-spills", "-Xcompiler=-fPIC", "-shared"]
 
-# Attention, index, hyper-connections, Engram, drafter and the other dense work.
+[library.exl3_slim]
+cuda = "12.4"
+at = "exl3"
+to = "exl3_slim.so"
+build = "nvcc"
+sources = ["exl3_slim.cu"]
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.exl3_panel]
+cuda = "12.4"
+at = "exl3"
+to = "exl3_panel.so"
+build = "nvcc"
+sources = ["exl3_panel.cu"]
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.exl3_wide]
+cuda = "12.4"
+at = "exl3"
+to = "exl3_wide.so"
+build = "nvcc"
+sources = ["exl3_wide.cu"]
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.exl3_send_rows4]
+cuda = "12.4"
+at = "exl3"
+to = "exl3_send_rows4.so"
+build = "nvcc"
+define = ["EXL3_TILE_ROWS=4"]
+halve = ["project"]
+sources = ["exl3_send.cu"]
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.exl3_native_rows4]
+cuda = "12.4"
+at = "exl3"
+to = "exl3_native_rows4.so"
+build = "nvcc"
+define = ["NATIVE_ROWS4"]
+halve = ["up_four", "down_four"]
+sources = ["exl3_native.cu", "../v41tiles/tiles.cu", "../v41tiles/panels.cu", "../v41tiles/act.cu", "../v41astra/routing.cu", "../v41pfw2/w2.cu", "../v41slim/slim_experts.cu", "exl3_native_slim4.cu"]
+include = ["@kernels/v41tiles", "@kernels/v41astra", "@kernels/v41pfw2", "@kernels/v41slim"]
+prepare = ["mma_fragments"]
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared", "-Xlinker", "-Bsymbolic"]
+
+[library.exl3_prompt]
+cuda = "12.4"
+at = "exl3"
+to = "exl3_prompt.so"
+build = "nvcc"
+sources = ["exl3_prompt.cu"]
+include = ["@kernels/v41tiles", "@kernels/v41astra", "@kernels/v41pfw2"]
+prepare = ["mma_fragments"]
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared", "-Xlinker", "-Bsymbolic"]
+
+[library.exl3_native_prompt]
+cuda = "12.4"
+at = "exl3"
+to = "exl3_native_prompt.so"
+build = "nvcc"
+sources = ["exl3_native_prompt.cu"]
+include = ["@kernels/v41tiles", "@kernels/v41astra", "@kernels/v41pfw2"]
+prepare = ["mma_fragments"]
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared", "-Xlinker", "-Bsymbolic"]
+
+[library.exl3_split]
+cuda = "12.4"
+at = "exl3"
+to = "exl3_split.so"
+build = "nvcc"
+sources = ["exl3_split.cu"]
+include = ["@kernels/v41tiles"]
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.exl3_split_send_rows4]
+cuda = "12.4"
+at = "exl3"
+to = "exl3_split_send_rows4.so"
+build = "nvcc"
+define = ["EXL3_TILE_ROWS=4"]
+halve = ["split_product"]
+sources = ["exl3_split_send.cu"]
+include = ["@kernels/v41tiles"]
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.exl3_split_prompt]
+cuda = "12.4"
+at = "exl3"
+to = "exl3_split_prompt.so"
+build = "nvcc"
+sources = ["exl3_split_prompt.cu"]
+include = ["@kernels/v41tiles"]
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+spills = "the first of its two launches for split experts, 16 bytes; the library we ran has the same code"
+
+# The six rows of a decode round: attention, router, index search, the sums between the four cards.
+
+[library.v41open6]
+cuda = "12.4"
+at = "v41open6"
+to = "vllm/model_executor/kernels/v41open6.so"
+build = "nvcc"
+sources = ["open6.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41ask6]
+cuda = "12.4"
+at = "v41ask6"
+to = "vllm/model_executor/kernels/v41ask6.so"
+build = "nvcc"
+sources = ["ask6.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41keys6]
+cuda = "12.4"
+at = "v41keys6"
+to = "vllm/model_executor/kernels/v41keys6.so"
+build = "nvcc"
+sources = ["keys6.cu"]
+digest = "sidecar"
+include = ["@kernels/v41ask6"]
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41choose6]
+cuda = "12.4"
+at = "v41choose6"
+to = "vllm/model_executor/kernels/v41choose6.so"
+build = "nvcc"
+sources = ["choose6.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41seek6]
+cuda = "12.4"
+at = "v41seek6"
+to = "vllm/model_executor/kernels/v41seek6.so"
+build = "nvcc"
+sources = ["seek6.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41best6]
+cuda = "12.4"
+at = "v41best6"
+to = "vllm/model_executor/kernels/v41best6.so"
+build = "nvcc"
+sources = ["best6.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41lean6]
+cuda = "12.4"
+at = "v41lean6"
+to = "vllm/model_executor/kernels/v41lean6.so"
+build = "nvcc"
+sources = ["lean6.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41turn6]
+cuda = "12.4"
+at = "v41turn6"
+to = "vllm/model_executor/kernels/v41turn6.so"
+build = "nvcc"
+sources = ["turn6.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41turn2]
+cuda = "12.4"
+at = "v41turn6"
+to = "vllm/model_executor/kernels/v41turn2.so"
+build = "nvcc"
+sources = ["turn6.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared", "-DLATE6", "-DTWO"]
+
+[library.v41unit6]
+cuda = "12.4"
+at = "v41unit6"
+to = "vllm/model_executor/kernels/v41unit6.so"
+build = "nvcc"
+sources = ["../v41late6/settle.cu", "choose6.cu", "../v41turn6/turn6.cu"]
+include = ["@kernels/v41late6"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared", "-DLATE6"]
+
+[library.v41slims_sent]
+cuda = "12.4"
+at = "v41settle6"
+to = "vllm/model_executor/kernels/v41slims_sent.so"
+build = "nvcc"
+sources = ["slim_settle.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41slim]
+at = "v41slim"
+to = "vllm/model_executor/kernels/v41slim.so"
+build = "nvcc"
+sources = ["slim.cu"]
+prepare = ["dmv_load"]
+digest = "sidecar"
+
+[library.v41slima]
+at = "v41slim"
+to = "vllm/model_executor/kernels/v41slima.so"
+build = "nvcc"
+sources = ["attend6_c.cu"]
+digest = "sidecar"
+
+[library.v41slimx]
+at = "v41slim"
+to = "vllm/model_executor/kernels/v41slimx.so"
+build = "nvcc"
+sources = ["slim_experts.cu"]
+digest = "sidecar"
+
+[library.v41index]
+at = "v41slim"
+to = "vllm/model_executor/kernels/v41index.so"
+build = "nvcc"
+sources = ["slim_index.cu"]
+cuda = "12.4"
+digest = "sidecar"
+
+[library.v41split]
+at = "v41slim"
+to = "vllm/model_executor/kernels/v41split.so"
+build = "nvcc"
+sources = ["slim_split.cu"]
+prepare = ["dmv_load"]
+define = ["AHEAD=1"]
+digest = "sidecar"
+
+[library.v41emc]
+at = "v41emc"
+to = "vllm/model_executor/kernels/v41emc.so"
+build = "nvcc"
+sources = ["coupling.cu"]
+digest = "sidecar"
+
+[library.v41five]
+cuda = "12.4"
+at = "v41five"
+to = "vllm/model_executor/kernels/v41five.so"
+build = "nvcc"
+sources = ["five.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-gencode", "arch=compute_70,code=sm_70", "-Xcompiler=-fPIC,-fvisibility=default", "-Xptxas=-v", "-shared"]
+
+[library.v41early6]
+cuda = "12.4"
+at = "v41early6"
+to = "vllm/model_executor/kernels/v41early6.so"
+build = "nvcc"
+sources = ["early6.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41dk23_ops]
+at = "v41dk23"
+to = "vllm/model_executor/kernels/v41dk23_ops.so"
+build = "torch"
+sources = ["dense8.cu", "attend.cu", "experts.cu", "open.cu", "transition.cu", "accept.cu", "tokens.cu", "settle6.cu", "attend6.cu", "binding.cpp", "binding6.cpp"]
+cuda_flags = ["-O3", "--diag-error=940", "-Xcompiler=-Werror=return-type", "-Xptxas=-v", "-lineinfo", "-Xcompiler=-fvisibility=hidden", "-DV41_EVICT"]
+digest = "sidecar"
+
+# A prompt chunk: attention, norms, index search, sums and the hand-offs between boards.
+
+[library.v41pf25_attn]
+cuda = "12.4"
+at = "v41pf25"
+to = "vllm/model_executor/kernels/v41pf25_attn.so"
+build = "nvcc"
+sources = ["attn.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared", "-DBREAK=0"]
+
+[library.v41pf25_norm]
+cuda = "12.4"
+at = "v41pf25"
+to = "vllm/model_executor/kernels/v41pf25_norm.so"
+build = "nvcc"
+sources = ["norm.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared", "-DBREAK=0"]
+
+[library.v41pf25_rows]
+cuda = "12.4"
+at = "v41pf25"
+to = "vllm/model_executor/kernels/v41pf25_rows.so"
+build = "nvcc"
+sources = ["rows.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared", "-DBREAK=0"]
+
+[library.v41pf25_two]
+cuda = "12.4"
+at = "v41pf25"
+to = "vllm/model_executor/kernels/v41pf25_two.so"
+build = "nvcc"
+sources = ["index_two.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared", "-DLEAST=(8*Keys)", "-DTBREAK=0"]
+
+[library.v41pf25_pack]
+cuda = "12.4"
+at = "v41pf25"
+to = "vllm/model_executor/kernels/v41pf25_pack.so"
+build = "nvcc"
+sources = ["index_packed.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared", "-DLEAST=(8*Keys)", "-DPBREAK=0"]
+
+[library.v41unpack16]
+cuda = "12.4"
+at = "v41unpack16"
+to = "vllm/model_executor/kernels/v41unpack16.so"
+build = "nvcc"
+sources = ["unpack16.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41winlane]
+cuda = "12.4"
+at = "v41winlane"
+to = "vllm/model_executor/kernels/v41winlane.so"
+build = "nvcc"
+sources = ["winlane.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared", "-DBREAK=0"]
+
+[library.v41blocks]
+cuda = "12.8"
+at = "v41blocks"
+to = "vllm/model_executor/kernels/v41blocks.so"
+build = "nvcc"
+sources = ["v41blocks.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41pf23_layer]
+at = "v41pf23"
+to = "vllm/model_executor/kernels/v41pf23_layer.so"
+build = "nvcc"
+sources = ["v41pf23_layer.cu"]
+cuda_flags = ["-std=c++17", "-O3", "-gencode", "arch=compute_70,code=sm_70", "-shared", "-Xcompiler=-fPIC", "-lineinfo", "--fmad=false", "-Xptxas=-v"]
+digest = "sidecar"
+
+[library.v41pf23_index]
+at = "v41pf23"
+to = "vllm/model_executor/kernels/v41pf23_index.so"
+build = "nvcc"
+sources = ["v41pf23_index.cu"]
+digest = "sidecar"
+spills = "the third form of the index push, a trial the engine never launches, spills 136 bytes"
+
+[library.v41pf23_long]
+at = "v41pf23"
+to = "vllm/model_executor/kernels/v41pf23_long.so"
+build = "nvcc"
+sources = ["v41pf23_long.cu"]
+digest = "sidecar"
+spills = "v41pf23_index.cu, which it includes, brings the same trial kernel with it: 136 bytes, never launched"
+
+[library.v41lk23_exchange]
+at = "v41lk23"
+to = "vllm/model_executor/kernels/v41lk23_exchange.so"
+build = "nvcc"
+sources = ["v41lk23_exchange.cu"]
+digest = "sidecar"
+
+[library.v41lk23_hop]
+at = "v41lk23"
+to = "vllm/v1/worker/gpu/v41lk23_hop.so"
+build = "nvcc"
+sources = ["v41lk23_hop.cu"]
+cuda = "12.4"
+digest = "sidecar"
+
+[library.v41lk23_engram]
+at = "v41lk23"
+to = "vllm/model_executor/layers/v41lk23_engram.so"
+build = "g++"
+sources = ["engram_reader.cpp"]
+digest = "sidecar"
+
+[library.v41bt23_engram]
+at = "v41lk23"
+to = "vllm/model_executor/layers/v41bt23_engram.so"
+build = "g++"
+sources = ["engram_reader.cpp"]
+digest = "sidecar"
+define = ["V41_ENGRAM_IDLE_NS=200000"]
+
+# The rest of the dense work, the hyper-connections, Engram and the drafter.
 
 [library.v41astra_ops]
 at = "v41astra"
@@ -95,6 +496,133 @@ to = "vllm/model_executor/kernels/mhc/v41mhc/build/v41mhc.so"
 build = "torch"
 sources = ["v41mhc.cu"]
 cuda_flags = ["-O3", "-gencode", "arch=compute_70,code=sm_70", "-std=c++17", "--fmad=false", "-Xptxas=-v"]
+
+[library.v41downq]
+cuda = "12.4"
+at = "v41downq"
+to = "vllm/model_executor/kernels/v41downq.so"
+build = "nvcc"
+sources = ["downq.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41downw]
+cuda = "12.4"
+at = "v41downw"
+to = "vllm/model_executor/kernels/v41downw.so"
+build = "nvcc"
+sources = ["downw.cu"]
+include = ["@kernels/v41downq"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41keys]
+cuda = "12.4"
+at = "v41keys"
+to = "vllm/model_executor/kernels/v41keys.so"
+build = "nvcc"
+sources = ["keys.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41near6]
+cuda = "12.4"
+at = "v41near6"
+to = "vllm/model_executor/kernels/v41near6.so"
+build = "nvcc"
+sources = ["near6.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41tail6]
+cuda = "12.4"
+at = "v41tail6"
+to = "vllm/model_executor/kernels/v41tail6.so"
+build = "nvcc"
+sources = ["tail6.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41guess6]
+cuda = "12.4"
+at = "v41guess6"
+to = "vllm/model_executor/kernels/v41guess6.so"
+build = "nvcc"
+sources = ["guess6.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-gencode", "arch=compute_70,code=sm_70", "-Xcompiler=-fPIC,-fvisibility=default", "-Xptxas=-v", "-shared"]
+
+[library.v41place]
+cuda = "12.4"
+at = "v41place"
+to = "vllm/model_executor/kernels/v41place.so"
+build = "nvcc"
+sources = ["place.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-DXBREAK=0", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41copies]
+cuda = "12.4"
+at = "v41copies"
+to = "vllm/model_executor/kernels/v41copies.so"
+build = "nvcc"
+sources = ["copies.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-gencode", "arch=compute_70,code=sm_70", "-Xcompiler=-fPIC,-fvisibility=default", "-Xptxas=-v", "-shared"]
+
+[library.v41settle5]
+cuda = "12.4"
+at = "v41settle5"
+to = "vllm/model_executor/kernels/v41settle5.so"
+build = "nvcc"
+sources = ["settle5.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-gencode", "arch=compute_70,code=sm_70", "-Xcompiler=-fPIC,-fvisibility=default", "-Xptxas=-v", "-shared"]
+
+[library.v41wide6]
+cuda = "12.4"
+at = "v41wide6"
+to = "vllm/model_executor/kernels/v41wide6.so"
+build = "nvcc"
+sources = ["wide6.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41attend5]
+cuda = "12.4"
+at = "v41attend5"
+to = "vllm/model_executor/kernels/v41attend5.so"
+build = "nvcc"
+sources = ["attend5.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-gencode", "arch=compute_70,code=sm_70", "-Xcompiler=-fPIC,-fvisibility=default", "-Xptxas=-v", "-shared"]
+
+[library.v41draft5]
+cuda = "12.4"
+at = "v41draft5"
+to = "vllm/model_executor/kernels/v41draft5.so"
+build = "nvcc"
+sources = ["draft5.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
+
+[library.v41down5]
+cuda = "12.4"
+at = "v41down5"
+to = "vllm/model_executor/kernels/v41down5.so"
+build = "nvcc"
+sources = ["down5.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-gencode", "arch=compute_70,code=sm_70", "-Xcompiler=-fPIC,-fvisibility=default", "-Xptxas=-v", "-shared"]
+
+[library.v41few]
+cuda = "12.4"
+at = "v41few"
+to = "vllm/model_executor/kernels/v41few.so"
+build = "nvcc"
+sources = ["few.cu"]
+digest = "sidecar"
+cuda_flags = ["-O3", "-std=c++17", "-DXBREAK=0", "-Xcompiler=-fPIC,-fvisibility=default", "-gencode", "arch=compute_70,code=sm_70", "-Xptxas=-v", "-shared"]
 
 [library.v41k]
 cuda = "12.6"

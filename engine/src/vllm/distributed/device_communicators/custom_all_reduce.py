@@ -3,6 +3,7 @@
 
 import os
 from contextlib import contextmanager
+from types import ModuleType
 from typing import TYPE_CHECKING, cast
 
 import regex as re
@@ -125,6 +126,25 @@ def _group_p2p_verified(
     return all(status is True for status in statuses)
 
 
+def _launch_mailboxes(reserved: int) -> tuple[list[tuple[str, ModuleType, int]], int]:
+    """The V4.1 launches with a mailbox of their own behind the push's ``reserved`` bytes: this
+    class's attribute for it, its binding and where it starts; and the bytes with all of them."""
+    found = []
+    if envs.VLLM_V41_SPLIT_QKV6:
+        from vllm.model_executor.kernels import v41split_bind
+
+        found.append(("split_qkv6", v41split_bind))
+    if envs.VLLM_V41_ROUTE4:
+        from vllm.model_executor.kernels import v41route4_bind
+
+        found.append(("route4", v41route4_bind))
+    placed = []
+    for name, bind in found:
+        placed.append((name, bind, reserved))
+        reserved += bind.BYTES
+    return placed, reserved
+
+
 is_weak_contiguous = weak_contiguous
 
 
@@ -162,6 +182,8 @@ class CustomAllreduce:
         self.disabled = True
         self.long_prefill_output_ptrs: list[int] | None = None
         self.push_hc6: PushHC6 | None = None
+        self.split_qkv6: tuple[int, ...] | None = None
+        self.route4: tuple[int, ...] | None = None
         self.sm70_tp4_push_buffer_ptrs: list[int] | None = None
         self.sm70_tp8_hierarchical_push_buffer_ptrs: list[int] | None = None
 
@@ -389,6 +411,7 @@ class CustomAllreduce:
                 if exact_tp4:
                     raise ValueError("PUSH_HC6 requires the ordinary four-card push")
                 reserved += v41_push_hc6.EXTRA_BYTES
+            mailboxes, reserved = _launch_mailboxes(reserved)
             self.sm70_tp4_push_buffer_ptrs = self.create_shared_buffer(
                 reserved,
                 group=group,
@@ -402,6 +425,12 @@ class CustomAllreduce:
                         rank, self.sm70_tp4_push_buffer_ptrs, push_buffer_size
                     )
                 dist.barrier(group=group)
+            for name, bind, at in mailboxes:
+                boxes = tuple(p + at for p in self.sm70_tp4_push_buffer_ptrs)
+                with torch.cuda.device(self.device):
+                    bind.open_box(boxes[rank])
+                dist.barrier(group=group)  # no card writes before all four are empty
+                setattr(self, name, boxes)
             mtp5_status = (
                 "enabled"
                 if self._policy.native.registry_bool(
@@ -1067,7 +1096,7 @@ class CustomAllreduce:
                 )
                 self.long_prefill_output_ptrs = None
             if self.sm70_tp4_push_buffer_ptrs is not None:
-                self.push_hc6 = None
+                self.push_hc6 = self.split_qkv6 = self.route4 = None
                 self.free_shared_buffer(self.sm70_tp4_push_buffer_ptrs, rank=self.rank)
                 self.sm70_tp4_push_buffer_ptrs = None
             if self.sm70_tp8_hierarchical_push_buffer_ptrs is not None:

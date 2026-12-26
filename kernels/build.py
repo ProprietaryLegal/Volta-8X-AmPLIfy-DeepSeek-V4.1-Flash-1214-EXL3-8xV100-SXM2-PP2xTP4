@@ -48,6 +48,7 @@ class Library:
     cxx_flags: tuple[str, ...]
     ld_flags: tuple[str, ...]
     define: tuple[str, ...]
+    halve: tuple[str, ...]  # kernels whose multiplies lose the machine steps of four unused rows (halve.py)
     cuda: str
     digest: str  # "sidecar": NAME.sha256 beside it; "s4": the json its loader reads; "": its loader asks for none
     spills: str
@@ -68,7 +69,7 @@ class Place:
 
 def libraries() -> dict[str, Library]:
     def one(name: str, r: dict) -> Library:
-        lists = {k: tuple(r.get(k, ())) for k in ("prepare", "include", "cuda_flags", "cxx_flags", "ld_flags", "define")}
+        lists = {k: tuple(r.get(k, ())) for k in ("prepare", "include", "cuda_flags", "cxx_flags", "ld_flags", "define", "halve")}
         return Library(name=name, at=r["at"], to=r["to"], build=r["build"], sources=tuple(r["sources"]), cuda=r.get("cuda", "12.8"),
                        digest=r.get("digest", ""), spills=r.get("spills", ""), **lists)
     return {n: one(n, r) for n, r in tomllib.loads((HERE / "libraries.toml").read_text())["library"].items()}
@@ -142,7 +143,7 @@ def build(lib: Library, place: Place) -> str:
     library, log, cuda = out / f"{lib.name}.so", out / "build.log", place.cuda[lib.cuda]
     env = {**os.environ, "CUDA_HOME": str(cuda), "CUDA_VISIBLE_DEVICES": "", "CXX": "g++-13", "CC": "gcc-13", "TORCH_CUDA_ARCH_LIST": "7.0",
            "MAX_JOBS": "1", "PATH": f"{Path(sys.executable).parent}:{cuda / 'bin'}:{os.environ['PATH']}"}
-    include = [i.replace("@engine", str(place.engine)).replace("@site", str(place.site)) for i in lib.include]
+    include = [i.replace("@engine", str(place.engine)).replace("@site", str(place.site)).replace("@kernels", str(place.out / "src")) for i in lib.include]
     if missing := [i for i in include if not Path(i).is_dir()]:
         raise SystemExit(f"kernels/build.py: {lib.name} needs the headers of {missing[0]}")
     sources, defines = [str(src / s) for s in lib.sources], [f"-D{d}" for d in lib.define]
@@ -151,8 +152,14 @@ def build(lib: Library, place: Place) -> str:
             run([str(cuda / "bin/nvcc"), "-ccbin=g++-13", *(lib.cuda_flags or NVCC_FLAGS), *defines, f"-I{src}", *(f"-I{i}" for i in include), *sources, "-o", str(library)], log, env)
         case "torch" | "torch-module":
             run(torch_program(lib, src, out, include), log, env)
+        case "g++":
+            run(["g++-13", "-std=c++17", "-O2", "-fPIC", "-shared", "-pthread", *defines, "-o", str(library), *sources], log, env)
         case other:
             raise SystemExit(f"kernels/build.py: {lib.name} has the unknown recipe {other!r}")
+    if lib.halve:  # cuobjdump comes with 12.8 here and reads every release's libraries
+        whole = library.rename(library.with_suffix(".all.so"))
+        run([sys.executable, "-B", str(HERE / "halve.py"), str(whole), str(library), *lib.halve], out / "halve.log",
+            {**env, "PATH": f"{place.cuda['12.8'] / 'bin'}:{env['PATH']}"})
     spilled = re.findall(r"^.* ([1-9][0-9]*) bytes spill stores.*$", log.read_text(), re.M)
     if spilled and not lib.spills:
         raise SystemExit(f"kernels/build.py: {lib.name} spills {'+'.join(spilled)} bytes, see {log}")

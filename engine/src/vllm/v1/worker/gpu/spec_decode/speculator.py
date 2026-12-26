@@ -13,6 +13,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal
+from vllm.models.deepseek_v41 import read_half
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import (
@@ -64,6 +65,15 @@ class TargetSamplingHooks:
         self, input_batch, output, num_sampled, num_rejected, hidden_states, logger
     ) -> None:
         return None
+
+    def rejected_later(self, input_batch: InputBatch) -> torch.Tensor | None:
+        """Where this step's count of rejected tokens will stand once ``keep_books``
+        has launched; None: the runner writes the step down itself."""
+        return None
+
+    def keep_books(self, input_batch, req_states, sampler, sampled_tokens, num_sampled, aux_hidden_states) -> bool:
+        """What the runner's post_update does, if ``rejected_later`` took this step; else False."""
+        return False
 
 
 class BaseSpeculator(TargetSamplingHooks, ABC):
@@ -126,7 +136,7 @@ class DraftModelSpeculator(BaseSpeculator):
 
         self.scheduler_config = vllm_config.scheduler_config
         self.max_num_reqs = self.scheduler_config.max_num_seqs
-        self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
+        self.max_num_tokens = read_half.most_rows(self.scheduler_config.max_num_batched_tokens)
         self.max_model_len = vllm_config.model_config.max_model_len
         self.draft_max_seq_len = self.max_model_len
         # We need to get the hidden size from the draft model config because

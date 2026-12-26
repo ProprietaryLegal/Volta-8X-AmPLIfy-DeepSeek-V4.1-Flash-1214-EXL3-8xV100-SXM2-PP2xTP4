@@ -272,6 +272,13 @@ class ResponsesRequest(OpenAIBaseModel):
             "numeric values, used by custom extensions."
         ),
     )
+    think_twice: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the model thinks twice in this request (VLLM_V41_TWICE). "
+            "Not given: the server's default, which think-twice on|off sets."
+        ),
+    )
     kv_transfer_params: dict[str, Any] | None = Field(
         default=None,
         description="KVTransfer parameters used for disaggregated serving.",
@@ -402,6 +409,8 @@ class ResponsesRequest(OpenAIBaseModel):
         extra_args: dict[str, Any] = self.vllm_xargs if self.vllm_xargs else {}
         if self.kv_transfer_params:
             extra_args["kv_transfer_params"] = self.kv_transfer_params
+        if self.think_twice is not None:
+            extra_args["think_twice"] = self.think_twice
 
         return SamplingParams.from_optional(
             temperature=temperature,

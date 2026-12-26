@@ -25,6 +25,7 @@ def test_v41_metadata_carries_noncausal_contract_into_the_existing_proposer():
     builder = SimpleNamespace(
         prefill_flag=torch.ones(1, dtype=torch.bool),
         kv_cache_spec=SimpleNamespace(block_size=16),
+        _set_flag=lambda use, common: None,
     )
     metadata = V41CacheBuilder.build(
         cast(V41CacheBuilder, builder), 0, cast(CommonAttentionMetadata, common)

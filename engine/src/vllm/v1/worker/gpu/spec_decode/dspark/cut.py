@@ -22,9 +22,7 @@ persistent per-request buffers.
 
 The fork rule is the old runner's ``DSparkProposer._select_verification_lengths``
 (``v1/spec_decode/dspark.py``), operation for operation, so the same logits give
-the same lengths. The product rule is Baseten's (UPSTREAM:
-``crates/kernels/cu/draft_markov.cu`` 107-148 and 252-260, ``model.rs``
-3896-3905): the running product of sigmoids against a per-position threshold
+the same lengths. The product rule: the running product of sigmoids against a per-position threshold
 whose last two positions are halved and quartered, at least one draft.
 """
 

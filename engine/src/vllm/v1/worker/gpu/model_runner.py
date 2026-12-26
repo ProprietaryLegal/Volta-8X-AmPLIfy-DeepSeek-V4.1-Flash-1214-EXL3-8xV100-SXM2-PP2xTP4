@@ -20,6 +20,7 @@ instead of embedding feature-specific logic directly.
 import functools
 import gc
 import time
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from copy import deepcopy
 from typing import Any, NamedTuple
@@ -28,17 +29,20 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from vllm import envs
 from vllm.compilation.counter import compilation_counter
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
+    get_tp_group,
     prepare_communication_buffer_for_model,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.lora.layers import LoRAMapping
+from vllm.model_executor.kernels import v41_board
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
 )
@@ -54,6 +58,15 @@ from vllm.model_executor.warmup.sm70_runtime import (
     speculator_warmup_tasks,
     warmup_v2_convolution,
 )
+from vllm.models.deepseek_v41.copied_guesses import KNOB as COPY_GUESSES
+from vllm.models.deepseek_v41.copied_guesses import CopiedGuesses
+from vllm.models.deepseek_v41.copied_guesses import build as build_copied_guesses
+from vllm.models.deepseek_v41 import hc_quarter
+from vllm.models.deepseek_v41.live_rows import bind as bind_live_rows
+from vllm.models.deepseek_v41.parts import Parts, run_to_end
+from vllm.models.deepseek_v41 import early_rows, read_half
+from vllm.models.deepseek_v41.prompt_tail_pp import Announced, Incoming
+from vllm.models.deepseek_v41.run_ahead import HandedTensors
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
@@ -68,6 +81,7 @@ from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.core.sched.v41_multi_seq import multi_seq_requested
+from vllm.v1.core.sched.v41_read_slices import SMALL
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     KVCacheConfig,
@@ -75,6 +89,8 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
+from vllm.v1 import v41_four_alike
+from vllm.v1.v41_round_clock import Card, Host, RoundClock, round_clock
 from vllm.v1.spec_decode.profiling import create_step_profiler
 from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 from vllm.v1.worker.gpu.async_utils import AsyncOutput, AsyncPoolingOutput
@@ -89,7 +105,8 @@ from vllm.v1.worker.gpu.buffer_utils import (
     async_copy_to_gpu,
     set_default_max_concurrency,
 )
-from vllm.v1.worker.gpu.v41_pp_handoff import LeanIntermediateTensors
+from vllm.v1.worker.gpu.v41_chunk_handoff import ChunkInput
+from vllm.v1.worker.gpu.v41_pp_handoff import IN_PLACE, InPlace, LeanIntermediateTensors
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -148,11 +165,18 @@ from vllm.v1.worker.gpu.spec_decode.target_sampling import ComputedTargetLogits
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
+from vllm.v1.worker.gpu import v41_one_late, v41_round_ahead
+from vllm.v1.worker.gpu.v41_inputs_ahead import SWITCH as INPUTS_AHEAD
+from vllm.v1.worker.gpu.v41_inputs_ahead import InputsAhead, is_round
 from vllm.v1.worker.gpu.v41_multi_seq import V41MultiSeqRunner
+from vllm.v1.worker.gpu.v41_shadow import Shadow
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import KVBlockZeroer, clear_layer_kv_caches
 
 logger = init_logger(__name__)
+
+# VLLM_V41_READ_SLICES: a waiting prompt chunk's own attention metadata builder.
+V41_CHUNK_BUILDER = 1
 
 
 def _detach_model_runtime_state(model: nn.Module) -> None:
@@ -168,6 +192,9 @@ def _detach_model_runtime_state(model: nn.Module) -> None:
 
 class GPUModelRunner(LoRAModelRunnerMixin):
     v41_multi_seq: V41MultiSeqRunner | None = None
+    round_clock: RoundClock | None = None  # VLLM_V41_ROUND_CLOCK, for measuring
+    shadow: Shadow | None = None  # VLLM_V41_SHADOW, set by the worker with its hand-off
+    copied_guesses: CopiedGuesses | None = None  # VLLM_V41_COPY_GUESSES, on the last board: what a chat repeats in place of the drafter's guesses
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
@@ -180,7 +207,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
-        set_default_max_concurrency(vllm_config.max_concurrent_batches)
+        # The buffers a host table starts with: one a step in flight and the one
+        # in hand. With VLLM_V41_READ_SLICES there are up to two token steps more
+        # than chats in flight, beside as many empty steps as stages.
+        set_default_max_concurrency(
+            vllm_config.max_concurrent_batches
+            + (
+                1
+                if envs.VLLM_V41_READ_SLICES == "0"
+                else self.scheduler_config.max_num_seqs + 2
+            )
+        )
 
         self.device = device
         self._sm70_greedy_capability = greedy_capability(
@@ -222,6 +259,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Persistent buffer for intermediate tensors (non-first PP ranks).
         self.intermediate_tensors: IntermediateTensors | None = None
+        # VLLM_V41_PP_RUN_AHEAD: set by the worker on a stage with a lean hand-off.
+        self.v41_run_ahead = envs.VLLM_V41_PP_RUN_AHEAD
+        self.v41_forward_launched: Callable[[IntermediateTensors], None] | None = None
+        # VLLM_V41_PP_IN_PLACE: a prompt chunk is gathered into the buffers below.
+        self.v41_in_place = envs.VLLM_V41_PP_IN_PLACE
+        # VLLM_V41_INPUTS_AHEAD, on a stage that is not the last.
+        self.inputs_ahead: InputsAhead | None = None
+        self.round_ahead: v41_round_ahead.RoundAhead | None = None
 
         # Data parallelism.
         self.dp_size = self.parallel_config.data_parallel_size
@@ -292,6 +337,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 or self.speculative_config.method != "dspark"
             ):
                 raise ValueError("VLLM_V41_LOOKUP needs DSpark speculative decoding")
+            if envs.VLLM_V41_MAX_COUPLING:
+                # A looked-up draft that happens to equal the drafter's own would
+                # be taken for a draw from its law, which bends the text's law.
+                raise ValueError("VLLM_V41_MAX_COUPLING checks the drafter's own drafts only, not VLLM_V41_LOOKUP's")
             self.lookup_drafts = LookupDrafts(
                 lookup_cfg,
                 self.max_num_reqs,
@@ -310,9 +359,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 lookup_cfg.min_match,
                 lookup_cfg.window,
             )
+        if envs.VLLM_V41_COPY_GUESSES and self.is_last_pp_rank:
+            if self.speculative_config is None or self.speculative_config.method != "dspark" or self.num_speculative_steps != 5:
+                raise ValueError(f"{COPY_GUESSES} needs DSpark's five guesses")
+            if self.lookup_drafts is not None or not envs.VLLM_V41_ACCEPT_SHARD:
+                raise ValueError(f"{COPY_GUESSES} needs VLLM_V41_ACCEPT_SHARD=1 and no VLLM_V41_LOOKUP")
+            self.copied_guesses = build_copied_guesses(
+                envs.VLLM_V41_COPY_GUESSES, self.req_states.all_token_ids.gpu, self.req_states.total_len.gpu, self.device
+            )
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
-            max_num_tokens=self.max_num_tokens,
+            max_num_tokens=read_half.most_rows(self.max_num_tokens),
             device=self.device,
             dummy_positions=self._dummy_positions(),
         )
@@ -322,6 +379,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_speculative_steps=self.num_speculative_steps,
                 device=self.device,
             )
+        # VLLM_V41_FOUR_ALIKE: what this stage's four cards hold, compared every round.
+        four_alike = v41_four_alike.for_worker(
+            self.main_stream,
+            self.output_copy_stream,
+            waits_for_output=not self.use_async_scheduling,
+        )
+        if isinstance(four_alike, v41_four_alike.EarlierStage):
+            assert self.pp_handler is not None
+            self.pp_handler.watch_results(four_alike)
         # Prefix-anchored SWA: persistent GPU buffer for per-request prompt
         # lengths (stable device address across steps).
         self.prefix_anchor_lens_buffer: torch.Tensor | None = None
@@ -459,7 +525,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.load_config.load_format = "dummy"
         self.eplb.prepare_load()
         eplb_models_added = False
-        with DeviceMemoryProfiler() as m:
+        stretch = nullcontext()
+        if envs.VLLM_V41_LOAD_GROW:
+            from vllm.distributed.utils import get_worker_rank_suffix
+            from vllm.models.deepseek_v41.alloc_grow import loading
+
+            stretch = loading(self.device, get_worker_rank_suffix())
+        with DeviceMemoryProfiler() as m, stretch:
             model_loader = get_model_loader(self.vllm_config.load_config)
             logger.info("Loading model from scratch...")
 
@@ -536,8 +608,39 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
         self._pp_stage_hooks = self._resolve_pp_stage_hooks()
+        self._live_rows = (
+            bind_live_rows(self.model, self.input_buffers.input_ids)
+            if envs.VLLM_V41_LIVE_ROWS
+            else None
+        )
         if multi_seq_requested():
             self.v41_multi_seq = V41MultiSeqRunner(self)
+        if envs.VLLM_V41_INPUTS_AHEAD != "0":
+            if (
+                self.v41_multi_seq is None
+                or not self.use_pp
+                or self.use_dcp
+                or self.lora_config is not None
+                or self.lookup_drafts is not None
+                or self.use_async_scheduling
+                or envs.VLLM_V41_READ_SLICES != "0"
+            ):
+                raise ValueError(
+                    f"{INPUTS_AHEAD} is for DeepSeek-V4.1's slots in two or more "
+                    "stages, without prompt slices, lookup drafts, LoRA, DCP or "
+                    "async scheduling"
+                )
+            if not self.is_last_pp_rank:
+                self.inputs_ahead = InputsAhead(
+                    self, check=envs.VLLM_V41_INPUTS_AHEAD == "check"
+                )
+        if envs.VLLM_V41_ROUND_AHEAD:
+            v41_round_ahead.require(self, get_pp_group().world_size if self.use_pp else 1)
+            if self.inputs_ahead is not None:
+                self.round_ahead = v41_round_ahead.RoundAhead(self, self.inputs_ahead)
+        self.round_clock = round_clock(
+            f"pp{get_pp_group().rank_in_group}tp{get_tp_group().rank_in_group}"
+        )
         if self.is_pooling_model and self.is_last_pp_rank:
             self.pooling_runner = PoolingRunner(self.model)
         eplb_models_added |= self.eplb.maybe_register_model(
@@ -553,10 +656,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Save as persistent member so runtime can copy received data
             # into the same addresses that the CUDA graphs captured.
             self.intermediate_tensors = self.model.make_empty_intermediate_tensors(
-                batch_size=self.max_num_tokens,
+                # VLLM_V41_READ_SLICES: a chunk waits behind the rounds' rows.
+                # VLLM_V41_HC_QUARTER: a longer step has only its quarter there.
+                batch_size=hc_quarter.ROWS
+                if hc_quarter.ON
+                else self.max_num_tokens
+                + (SMALL if envs.VLLM_V41_READ_SLICES != "0" else 0),
                 dtype=self.model_config.dtype,
                 device=self.device,
             )
+            if self.v41_in_place:
+                logger.info("%s=1 active (stage %d)", IN_PLACE, get_pp_group().rank_in_group)
 
         get_offloader().post_init()
 
@@ -722,14 +832,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config,
             self.device,
             num_metadata_builders=(
-                NUM_METADATA_BUILDERS if self.prefill_overlap is not None else 1
+                NUM_METADATA_BUILDERS
+                if self.prefill_overlap is not None
+                else 1 + (envs.VLLM_V41_READ_SLICES != "0")
             ),
         )
         self._kernel_block_sizes = kernel_block_sizes
         self.block_tables = BlockTables(
             block_sizes=block_sizes,
             max_num_reqs=self.max_num_reqs,
-            max_num_batched_tokens=self.max_num_tokens,
+            max_num_batched_tokens=read_half.most_rows(self.max_num_tokens),
             max_num_blocks_per_group=max_num_blocks_per_group,
             device=self.device,
             kernel_block_sizes=kernel_block_sizes,
@@ -842,6 +954,39 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if warmed:
             logger.info_once("SM70 V2 auxiliary kernel warmup finished: %s", warmed)
 
+    def _place(self, rows: int) -> dict[str, torch.Tensor] | None:
+        """VLLM_V41_PP_IN_PLACE: the input buffers, for a step whose rows they hold."""
+        assert self.intermediate_tensors is not None
+        buffers = self.intermediate_tensors.tensors
+        return buffers if self.v41_in_place and rows <= len(buffers["hidden"]) else None
+
+    def _hand_in(
+        self, received: Mapping[str, torch.Tensor] | early_rows.Arriving, rows: int, stopped: bool | None
+    ) -> IntermediateTensors:
+        """What the stage before sent, as the model takes it: in the buffers whose
+        addresses the graphs know. With VLLM_V41_HC_QUARTER a chunk's residual came
+        straight into its room, and rows the buffers do not hold stay where they are."""
+        assert self.intermediate_tensors is not None
+        if isinstance(received, early_rows.Arriving):  # the model makes the residual
+            return early_rows.Incoming(self.intermediate_tensors.tensors["hidden"], received)
+        quarter = isinstance(received, hc_quarter.Received)
+        handed = (
+            dict(received)
+            if isinstance(received, InPlace)
+            else {
+                k: v[:rows].copy_(received[k][:rows]) if rows <= len(v) else received[k][:rows]
+                for k, v in self.intermediate_tensors.tensors.items()
+                if not (quarter and k == "hidden")
+            }
+        )
+        if quarter:
+            return hc_quarter.OwnRows({"hidden": received["hidden"], **handed})
+        return (
+            IntermediateTensors(handed)
+            if stopped is None
+            else HandedTensors(handed, stopped)
+        )
+
     def _speculator_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Hidden state fed to the drafter.
 
@@ -904,6 +1049,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if not self.is_first_pp_rank:
             assert self.intermediate_tensors is not None
             intermediate_tensors = self.intermediate_tensors[:num_tokens]
+            if hc_quarter.ON and num_tokens > hc_quarter.ROWS:
+                intermediate_tensors = self.model.make_empty_intermediate_tensors(
+                    batch_size=num_tokens,
+                    dtype=self.model_config.dtype,
+                    device=self.device,
+                )
 
         # Execute the model.
         self.execute_model(
@@ -987,10 +1138,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert self.pooling_runner is not None
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
+    def _trial_rows(self) -> int:
+        """Rows of the trial run at start. It carries no attention metadata, so every
+        card holds every row of a long step, more than any real prompt chunk does.
+        VLLM_V41_START_ROWS makes it shorter, where it does not size the KV cache."""
+        rows = envs.VLLM_V41_START_ROWS
+        if rows == 0:
+            return self.max_num_tokens
+        if not self.cache_config.kv_cache_memory_bytes:
+            raise ValueError(
+                "VLLM_V41_START_ROWS needs kv_cache_memory_bytes: without it the "
+                "trial run at start sizes the KV cache, and must be the longest step"
+            )
+        if not 8 < rows <= self.max_num_tokens:
+            raise ValueError(
+                f"VLLM_V41_START_ROWS={rows}: expected 0 or 9 to {self.max_num_tokens} rows"
+            )
+        logger.info("VLLM_V41_START_ROWS=%d active (%d before)", rows, self.max_num_tokens)
+        return rows
+
     @torch.inference_mode()
     def profile_run(self) -> None:
         hidden_states, sample_hidden_states = self._dummy_run(
-            self.max_num_tokens, skip_attn=True, is_profile=True
+            self._trial_rows(), skip_attn=True, is_profile=True
         )
 
         # Only run sampler/pooler on last PP rank (non-last ranks return None).
@@ -1129,9 +1299,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if isinstance(self.model_state, DeepseekV41ModelState):
             # End of warm-up: this card's memory, and VLLM_V41_CARD_LIMIT_MIB.
             from vllm.distributed.utils import get_worker_rank_suffix
-            from vllm.models.deepseek_v41 import card_limit
+            from vllm.models.deepseek_v41 import alloc_grow, card_limit, thread_stack
+            from vllm.models.deepseek_v41.contract import worker_seats
 
-            card_limit.apply(self.device, get_worker_rank_suffix())
+            seats = worker_seats(
+                self.parallel_config.pipeline_parallel_size,
+                self.parallel_config.tensor_parallel_size,
+            )
+            seat = seats[self.parallel_config.rank]
+            meet = None
+            if any(s.shared for s in seats):  # the barrier is the world's: every worker comes
+                from vllm.distributed.parallel_state import get_world_group
+
+                world = get_world_group()
+                meet = functools.partial(torch.distributed.barrier, group=world.cpu_group)
+            thread_stack.tell(get_worker_rank_suffix())
+            alloc_grow.apply(self.device, get_worker_rank_suffix())
+            limited = card_limit.apply(self.device, get_worker_rank_suffix(), seat.share, meet)
+            if isinstance(limited, card_limit.Limited):
+                self.model_state.card_watch = card_limit.Watch(self.device, limited)
         return cuda_graph_size
 
     def _remove_request(self, req_id: str) -> bool:
@@ -1160,7 +1346,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for mm_hash in scheduler_output.free_encoder_mm_hashes:
                 self.encoder_cache.free_encoder_cache(mm_hash)
 
-    def update_pp_decode_requests(self) -> None:
+    def turn_ring(self, later: list[Callable[[], None]] | None = None) -> None:
+        """Take the result of one full pipeline traversal earlier, if it has one.
+
+        ``later`` (VLLM_V41_KEPT_FIRST): the launches that need its drafts are put there instead."""
+        if self.v41_multi_seq is not None:
+            self.v41_multi_seq.bind_pending()
+        self.update_pp_decode_requests(later)
+
+    def update_pp_decode_requests(self, later: list[Callable[[], None]] | None = None) -> None:
         pp_handler = getattr(self, "pp_handler", None)
         if pp_handler is None:
             return
@@ -1181,11 +1375,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_sampled,
             num_rejected,
         )
-        scatter_draft_tokens(
-            self.req_states.draft_tokens,
-            idx_mapping,
-            outputs["draft_tokens"],
-        )
+
+        def scatter() -> None:
+            if outputs["drafts"] is not None:
+                outputs["drafts"]()
+            scatter_draft_tokens(
+                self.req_states.draft_tokens,
+                idx_mapping,
+                outputs["draft_tokens"],
+            )
+
+        if later is None:
+            scatter()
+        else:
+            later.append(scatter)
 
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         for new_req_data in scheduler_output.scheduled_new_reqs:
@@ -1212,6 +1415,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             req_index = self.req_states.req_id_to_index[req_id]
             if self.lookup_drafts is not None:
                 self.lookup_drafts.reset_row(req_index)
+            if self.copied_guesses is not None:
+                self.copied_guesses.started(req_index)
 
             if self.encoder_cache is not None:
                 self.encoder_cache.add_request(req_id, new_req_data.mm_features)
@@ -1260,8 +1465,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
     def prepare_inputs(
-        self, scheduler_output: SchedulerOutput, batch_desc: BatchExecutionDescriptor
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_desc: BatchExecutionDescriptor,
+        later: list[Callable[[], None]] | None = None,
     ) -> InputBatch:
+        """``later`` (VLLM_V41_KEPT_FIRST): the launch that writes the token ids is put there instead."""
         num_tokens = scheduler_output.total_num_scheduled_tokens
         num_tokens_after_padding = batch_desc.num_tokens
         assert num_tokens > 0
@@ -1387,6 +1596,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.draft_tokens,
             cu_num_logits,
             total_num_logits,
+            later,
         )
 
         # CPU upper bound on seq_lens; padded entries left at zero.
@@ -1497,7 +1707,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
-        sample_hidden_states = hidden_states[input_batch.logits_indices]
+        if (
+            envs.VLLM_V41_GRAPH_OUTPUT
+            and input_batch.num_reqs == 1
+            and 0 < input_batch.num_draft_tokens == input_batch.num_tokens - 1 == len(hidden_states) - 1
+        ):
+            # One request's whole round: the logits' rows are all its rows, in order.
+            sample_hidden_states = hidden_states
+        else:
+            sample_hidden_states = hidden_states[input_batch.logits_indices]
         sampler_output = None
         cached_logits = None
         if input_batch.num_draft_tokens > 0:
@@ -1533,6 +1751,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 if cached_logits is not None
                 else self.model.compute_logits(sample_hidden_states)
             )
+            v41_four_alike.see_scores(logits)
             if input_batch.num_draft_tokens > 0:
                 assert self.speculator is not None
                 self.speculator.trace_target_logits(logits, input_batch, logger)
@@ -1563,13 +1782,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Get the number of sampled and rejected tokens.
         # For chunked prefills, num_sampled and num_rejected are both 0.
-        num_sampled, num_rejected = get_num_sampled_and_rejected(
-            sampler_output.num_sampled,
-            input_batch.seq_lens,
-            input_batch.cu_num_logits,
-            input_batch.idx_mapping,
-            self.req_states.prefill_len.gpu,
-        )
+        later = self.speculator.rejected_later(input_batch) if input_batch.num_draft_tokens > 0 else None
+        if later is not None:  # VLLM_V41_BOOKS6: a whole round, never a prompt's chunk
+            num_sampled, num_rejected = sampler_output.num_sampled, later
+        else:
+            num_sampled, num_rejected = get_num_sampled_and_rejected(
+                sampler_output.num_sampled,
+                input_batch.seq_lens,
+                input_batch.cu_num_logits,
+                input_batch.idx_mapping,
+                self.req_states.prefill_len.gpu,
+            )
         if input_batch.num_draft_tokens > 0:
             assert self.speculator is not None
             self.speculator.trace_target_output(
@@ -1579,6 +1802,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_rejected,
                 sample_hidden_states,
                 logger,
+            )
+        if (four_alike := v41_four_alike.last_stage()) is not None:
+            assert self.sampler is not None
+            slots, a_round = input_batch.idx_mapping, input_batch.num_draft_tokens > 0
+            states = self.sampler.sampling_states
+            four_alike.chosen(
+                input_batch.idx_mapping_np.tolist(),
+                sample_hidden_states,
+                sampler_output.sampled_token_ids,
+                num_sampled,
+                num_rejected,
+                {
+                    "input_ids": input_batch.input_ids[: input_batch.num_tokens],
+                    "positions": input_batch.positions[: input_batch.num_tokens],
+                    "seq_lens": input_batch.seq_lens,
+                }
+                if a_round
+                else {},
+                {
+                    "temperature": states.temperature.gpu[slots],
+                    "seeds": states.seeds.gpu[slots],
+                },
             )
         return sampler_output, num_sampled, num_rejected
 
@@ -1709,17 +1954,48 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        return run_to_end(
+            self.execute_parts(
+                scheduler_output,
+                intermediate_tensors,
+                dummy_run,
+                skip_attn_for_dummy_run,
+                is_profile,
+            )
+        )
+
+    def execute_parts(
+        self,
+        scheduler_output: SchedulerOutput,
+        intermediate_tensors: IntermediateTensors | None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        is_profile: bool = False,
+        halves: bool | None = None,
+    ) -> Parts[ModelRunnerOutput | IntermediateTensors | None]:
+        """``execute_model``. With ``halves`` set (VLLM_V41_READ_SLICES) it is
+        one prompt chunk that stops between its layers (DeepseekV41Model.parts):
+        v41_read_lane.ReadLane drives it, and has turned the ring of sampled
+        tokens for the step already."""
+        ahead = None
+        v41_board.check_waits()
         if not dummy_run:
             if self.device.type == "cuda":
                 self.mixed_prefill_timer.begin(scheduler_output)
             # Update the request states.
-            if self.v41_multi_seq is not None:
-                self.v41_multi_seq.bind_pending()
-            self.update_pp_decode_requests()
+            if self.round_clock is not None and is_round(scheduler_output):
+                self.round_clock.round()
+                self.round_clock.host(Host.ENTER)
+            if self.inputs_ahead is not None:
+                ahead = self.inputs_ahead.turned()
+            if halves is None and ahead is None:
+                self.turn_ring()
             if self.v41_multi_seq is not None:
                 self.v41_multi_seq.begin_step(scheduler_output)
             self.finish_requests(scheduler_output)
             self.free_states(scheduler_output)
+            if self.shadow is not None:
+                self.shadow.begin(scheduler_output)
             self.add_requests(scheduler_output)
             self.update_requests(scheduler_output)
             self.block_tables.apply_staged_writes()
@@ -1733,7 +2009,40 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
+                shadow = self.shadow
+                if shadow is not None:
+                    shadow.ahead(scheduler_output)
+                if self.inputs_ahead is not None:
+                    self.inputs_ahead.launch()
+                    if self.round_clock is not None and self.inputs_ahead.ahead is not None:
+                        self.round_clock.card(Card.PREPARED)
+                    # The inputs are made while the host waits to hear whether
+                    # what stands (VLLM_V41_SHADOW) is the next round already.
+                    if self.round_ahead is not None and not (shadow is not None and shadow.is_next()):
+                        if shadow is not None and self.inputs_ahead.ahead is not None:
+                            shadow.drop()
+                        self.round_ahead.launch()
                 return empty_output
+            if scheduler_output.v41_begun:
+                # VLLM_V41_SHADOW: this round ran in the empty step before.
+                assert self.shadow is not None
+                ran = self.shadow.take(scheduler_output)
+                if self.inputs_ahead is not None:
+                    self.inputs_ahead.passed(ahead, scheduler_output, ran.desc)
+                hidden_states, aux_hidden_states = (
+                    ran.hidden(self.use_aux_hidden_state_outputs)
+                    if self.is_last_pp_rank
+                    else (None, None)
+                )
+                self.execute_model_state = ExecuteModelState(
+                    input_batch=ran.inputs.batch,
+                    attn_metadata=ran.inputs.attn_metadata,
+                    slot_mappings_by_layer=ran.inputs.slot_mappings_by_layer,
+                    hidden_states=hidden_states,
+                    aux_hidden_states=aux_hidden_states,
+                    finished_req_ids=scheduler_output.finished_req_ids,
+                )
+                return None
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
@@ -1752,6 +2061,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.v41_multi_seq is not None
             and len(self.v41_multi_seq.selected) > 1
         )
+        # VLLM_V41_NON_BOS_GUARD: a graph has the experts closed to every row; a
+        # text's first step, however short its prompt, leaves them open to row 0.
+        opens_text = (
+            not dummy_run
+            and isinstance(self.model_state, DeepseekV41ModelState)
+            and self.model_state.opens_text(
+                [
+                    self.req_states.req_id_to_index[req_id]
+                    for req_id in scheduler_output.num_scheduled_tokens
+                ],
+                self.req_states,
+            )
+        )
+        # VLLM_V41_TWICE: a round that thinks twice has a graph for six rows only.
+        twice_eager = (
+            not dummy_run
+            and self.v41_multi_seq is not None
+            and self.v41_multi_seq.twice_eager(num_toks)
+        )
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
             # Encoder-decoder models such as Whisper should run eager/non-compiled
             # when encoder inputs are scheduled, because this step updates
@@ -1765,8 +2093,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_tok_count,
             self.dp_size,
             self.dp_rank,
-            need_eager=is_profile or skip_compiled or group_eager,
+            need_eager=is_profile or skip_compiled or group_eager or opens_text or twice_eager,
         )
+        asked_desc = batch_desc
+        if halves is not None and batch_desc.cg_mode != CUDAGraphMode.NONE:
+            raise RuntimeError(f"a prompt chunk in parts got the graph {batch_desc}")
         if not dummy_run and batch_desc.cg_mode != CUDAGraphMode.NONE:
             self.mixed_prefill_timer.mark_cuda_graph()
 
@@ -1779,10 +2110,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ple_prepared = False
         group_plan = None
         group_graph = None
+        launched = None
         if not dummy_run:
             # Common case.
+            if self.inputs_ahead is not None:
+                if ahead is not None:
+                    launched = self.inputs_ahead.take(ahead, scheduler_output, batch_desc)
+                self.inputs_ahead.note(scheduler_output, batch_desc)
             # Prepare all the inputs and copy to the input buffers.
-            input_batch = self.prepare_inputs(scheduler_output, batch_desc)
+            input_batch = (
+                self.prepare_inputs(scheduler_output, batch_desc)
+                if launched is None
+                else launched.batch
+            )
             if self.v41_multi_seq is not None:
                 group_plan = self.v41_multi_seq.plan_step(input_batch)
                 if group_plan is not None:
@@ -1805,7 +2145,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             early_model_inputs, ple_prepared = self.prepare_model_inputs_early(
                 input_batch, batch_desc.cg_mode
             )
-            block_tables, slot_mappings = self.prepare_attn(input_batch)
+            block_tables, slot_mappings = (
+                self.prepare_attn(input_batch)
+                if launched is None
+                else (launched.block_tables, launched.slot_mappings)
+            )
             # Hybrid Mamba align-mode prefix caching migrates recurrent state
             # across block boundaries before attention metadata consumes it.
             self.model_state.preprocess_state(
@@ -1867,7 +2211,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         attn_metadata = None
         slot_mappings_by_layer = None
-        if not (dummy_run and skip_attn_for_dummy_run):
+        if launched is not None:
+            attn_metadata = launched.attn_metadata
+            slot_mappings_by_layer = launched.slot_mappings_by_layer
+        elif not (dummy_run and skip_attn_for_dummy_run):
             assert slot_mappings is not None
             slot_mappings_by_layer = build_slot_mappings_by_layer(
                 slot_mappings, self.kv_cache_config
@@ -1880,6 +2227,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mappings,
                 self.attn_groups,
                 self.kv_cache_config,
+                **({} if halves is None else {"ubatch_id": V41_CHUNK_BUILDER}),
             )
 
         inputs_embeds = None
@@ -1923,17 +2271,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             assert self.intermediate_tensors is not None
             n = input_batch.num_tokens_after_padding
             received = (
-                intermediate_tensors.for_rows(n)
+                intermediate_tensors.for_rows(n, self._place(n))
                 if isinstance(intermediate_tensors, LeanIntermediateTensors)
                 else intermediate_tensors.tensors
             )
-            model_inputs["intermediate_tensors"] = IntermediateTensors(
-                {
-                    k: v[:n].copy_(received[k][:n])
-                    for k, v in self.intermediate_tensors.tensors.items()
-                }
+            stopped = (
+                intermediate_tensors.sender_stopped
+                if self.v41_run_ahead
+                and isinstance(
+                    intermediate_tensors, LeanIntermediateTensors | ChunkInput
+                )
+                else None
             )
+            if isinstance(received, Announced):  # the model takes the rest of a chunk
+                model_inputs["intermediate_tensors"] = Incoming(
+                    self.intermediate_tensors.tensors["hidden"][:n], received
+                )
+            elif isinstance(received, read_half.Crossed):  # the model takes a step of several chunks itself
+                model_inputs["intermediate_tensors"] = received
+            else:
+                model_inputs["intermediate_tensors"] = self._hand_in(received, n, stopped)
             del intermediate_tensors
+            if halves is not None:
+                del received  # a chunk may wait long: it keeps one copy
 
         # Profile only real MTP verification steps. Prefill, non-spec decode,
         # warmup, and ordinary production runs keep the event path disabled.
@@ -1980,6 +2340,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if isinstance(self.model_state, DeepseekV41ModelState)
             else nullcontext(),
             _group_step(group_plan),
+            nullcontext()
+            if dummy_run or self.v41_multi_seq is None
+            else self.v41_multi_seq.round_context(input_batch),
         ):
             # Run model.
             if group_graph is not None:
@@ -1991,12 +2354,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # Use explicit cudagraph replay for FULL mode.
                 # NOTE(woosuk): Here, we don't need to pass the input tensors,
                 # because they are already copied to the CUDA graph input buffers.
-                assert self.cudagraph_manager is not None
-                batch_desc = self.cudagraph_manager.select_attention_graph(
+                graphs = self.cudagraph_manager
+                if self.v41_multi_seq is not None and self.v41_multi_seq.twice:
+                    graphs = self.v41_multi_seq.graph_manager()
+                assert graphs is not None
+                batch_desc = graphs.select_attention_graph(
                     batch_desc, input_batch.seq_lens_cpu_upper_bound
                 )
                 self.kv_connector.pre_forward(scheduler_output)
-                model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+                if self._live_rows is not None:
+                    self._live_rows.expect(input_batch.num_reqs == 1 and input_batch.num_draft_tokens > 0)
+                begun = (
+                    None
+                    if self.round_ahead is None or dummy_run
+                    else self.round_ahead.take(batch_desc, launched is not None)
+                )
+                if self.round_clock is not None:
+                    if begun is None:
+                        self.round_clock.card(Card.GRAPH)
+                    self.round_clock.host(Host.LAUNCH)
+                model_output = graphs.run_fullgraph(batch_desc) if begun is None else begun.output
+                if self.round_clock is not None:
+                    self.round_clock.host(Host.LAUNCHED)
             elif overlap_split is not None:
                 assert block_tables is not None and slot_mappings is not None
                 self.kv_connector.pre_forward(scheduler_output)
@@ -2015,6 +2394,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     has_lora=self.lora_config is not None,
                 )
 
+                if self._live_rows is not None:
+                    self._live_rows.expect(input_batch.num_reqs == 1 and input_batch.num_draft_tokens > 0)
                 with set_forward_context(
                     attn_metadata,
                     self.vllm_config,
@@ -2026,7 +2407,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     skip_compiled=skip_compiled,
                 ):
                     self.kv_connector.pre_forward(scheduler_output)
-                    model_output = self.model(**model_inputs)
+                    if halves is None:
+                        model_output = self.model(**model_inputs)
+                    else:
+                        model_output = yield from self.get_model().forward_parts(
+                            **model_inputs, halves=halves
+                        )
+                if self.v41_forward_launched is not None and not dummy_run:
+                    # VLLM_V41_PP_RUN_AHEAD: before this stage's bookkeeping.
+                    self.v41_forward_launched(model_output)
         if stage_hooks is not None:
             # A prefill commits now; a decode arms for its sampled counts.
             stage_hooks[1](
@@ -2034,6 +2423,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 stage_num_computed,
                 input_batch.prefill_len_np[:stage_num_reqs].tolist(),
             )
+        if self.shadow is not None and not dummy_run:
+            self.shadow.launched(scheduler_output, asked_desc)
         if self._ple_offload_connector is not None:
             self._ple_offload_connector.release_outputs()
         self._step_profiler.finish_context(
@@ -2124,6 +2515,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         hidden_states = self.execute_model_state.hidden_states
         aux_hidden_states = self.execute_model_state.aux_hidden_states
         finished_req_ids = self.execute_model_state.finished_req_ids
+        advanced = self.execute_model_state.advanced
         self.execute_model_state = None
         mtp_profile_ctx = self._sm70_v2_mtp_profile_pending
         self._sm70_v2_mtp_profile_pending = None
@@ -2133,7 +2525,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             all_decode_next = self.pp_handler.receive(input_batch)
             # Advance query positions immediately; sampled/rejected tokens and
             # next-step drafts are applied from the PP-depth slot ring.
-            self.postprocess_num_computed_tokens(input_batch)
+            if not advanced:
+                self.postprocess_num_computed_tokens(input_batch)
             if not all_decode_next:
                 self.model_state.postprocess_state(
                     input_batch.idx_mapping,
@@ -2143,6 +2536,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             # Post-step KV connector related operations.
             kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
+            if isinstance(self.model_state, DeepseekV41ModelState):
+                self.model_state.step_over()
             return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
 
         # Last rank: sample tokens
@@ -2159,6 +2554,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._step_profiler.finish_context(
             mtp_profile_ctx, "target_sample", mtp_sample_start
         )
+
+        if self.round_clock is not None:
+            self.round_clock.card(Card.CHOSEN)
 
         assert self.prompt_logprobs_worker is not None
         prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
@@ -2217,16 +2615,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         mtp_state_update_start = self._step_profiler.start_context(mtp_profile_ctx)
         if group_plan is not None:
             self.v41_multi_seq.commit_sampled()
-        self.postprocess_sampled(
-            input_batch.idx_mapping,
-            sampler_output.sampled_token_ids,
-            num_sampled,
-            num_rejected,
-            input_batch.query_start_loc,
-        )
+        if self.speculator is not None and self.speculator.keep_books(
+            input_batch, self.req_states, self.sampler, sampler_output.sampled_token_ids, num_sampled, aux_hidden_states
+        ):
+            self.model_state.postprocess_state(input_batch.idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu)
+        else:
+            self.postprocess_sampled(
+                input_batch.idx_mapping,
+                sampler_output.sampled_token_ids,
+                num_sampled,
+                num_rejected,
+                input_batch.query_start_loc,
+            )
         self._step_profiler.finish_context(
             mtp_profile_ctx, "target_state_update", mtp_state_update_start
         )
+        if self.pp_handler is not None:
+            # VLLM_V41_KEPT_FIRST: before the drafter; the drafts follow.
+            self.pp_handler.send_kept(
+                sampler_output.sampled_token_ids, num_sampled, num_rejected, input_batch
+            )
         if mtp_profile_ctx is not None:
             # Profiling is explicit and diagnostic-only. This fence turns the
             # target phase into a directly comparable wall measurement while
@@ -2236,6 +2644,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 time.perf_counter() - mtp_profile_ctx["target_wall_start"]
             ) * 1000.0
 
+        sent_back = False
         if self.speculator is not None:
             assert self.sampler is not None
             requires_host_token_state = bool(
@@ -2287,6 +2696,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self._step_profiler.finish_context(
                 mtp_profile_ctx, "draft_total", mtp_draft_start
             )
+            if self.copied_guesses is not None and (last := self.speculator.chosen_alone(input_batch)) is not None:
+                self.copied_guesses(last.slot, int(input_batch.seq_lens_cpu_upper_bound[0]) + 1, draft_tokens[0], last.coupling)
+            # VLLM_V41_PP_HOP6: the first board waits for these tokens, so they
+            # leave before this board's own bookkeeping.
+            sent_back = self.pp_handler is not None and self.pp_handler.sends_back(
+                input_batch
+            )
+            if sent_back:
+                self.pp_handler.broadcast(
+                    sampler_output.sampled_token_ids,
+                    num_sampled,
+                    num_rejected,
+                    input_batch,
+                    draft_token_ids=draft_tokens,
+                )
+                if self.round_clock is not None:
+                    self.round_clock.card(Card.SENT)
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             num_draft_tokens = None
             if hasattr(self.speculator, "next_num_draft_tokens"):
@@ -2296,6 +2722,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 draft_tokens,
                 num_draft_tokens=num_draft_tokens,
             )
+            if hasattr(self.speculator, "store_late_context"):
+                # VLLM_V41_DRAFT_WINDOW_FIRST: behind the drafts, before the pages are copied.
+                self.speculator.store_late_context()
             if self.v41_multi_seq is not None:
                 # VLLM_V41_STORE / _DUMP: the drafter has written its window rows of
                 # this step's forward; a prompt end's drafter pages are copied now.
@@ -2304,7 +2733,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # None with VLLM_DSPARK_CUT_MODE off.
                 model_runner_output.dspark_cut = self.speculator.take_cut_report()
 
-        if self.pp_handler is not None:
+        if self.pp_handler is not None and not sent_back:
             # The drafter only runs on the last PP rank. Send its device-side
             # proposals with the sampled outputs so the first rank embeds the
             # actual drafts during the next target verification pass.
@@ -2338,9 +2767,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             model_runner_output.v41_multi_seq_drafts = drafts_for_step(
                 input_batch, self.take_draft_token_ids()
             )
+        if isinstance(self.model_state, DeepseekV41ModelState):
+            # The tokens and the drafts are on their way.
+            self.model_state.rings_depart()
+            self.model_state.step_over()
         if self.use_async_scheduling:
             return async_output
-        return async_output.get_output()
+        if self.shadow is not None:
+            self.shadow.look()  # while the card still works
+        if (four_alike := v41_four_alike.last_stage()) is not None:
+            # Before the output leaves: the chat's next round is not out yet.
+            four_alike.settle()
+        output = async_output.get_output()
+        if self.shadow is not None:
+            self.shadow.answered(output)
+        if self.round_clock is not None:
+            self.round_clock.host(Host.READ)
+        v41_one_late.check()
+        return output
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.draft_tokens_handler.get_draft_tokens()
@@ -2481,3 +2925,6 @@ class ExecuteModelState(NamedTuple):
     hidden_states: torch.Tensor | None
     aux_hidden_states: list[torch.Tensor] | None
     finished_req_ids: set[str]
+    # VLLM_V41_READ_SLICES: the request's position was moved when this stage
+    # ended the chunk; its sampling step comes later.
+    advanced: bool = False

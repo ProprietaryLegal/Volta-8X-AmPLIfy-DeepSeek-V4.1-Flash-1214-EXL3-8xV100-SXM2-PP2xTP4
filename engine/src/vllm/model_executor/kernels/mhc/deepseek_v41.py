@@ -297,6 +297,11 @@ def fp32_projection(x, weight, *, normalized=False, eps=1e-20):
             and weight.dtype == torch.bfloat16
             and weight.shape == (384, 5120)
         ):
+            if envs.VLLM_V41_SLIM_ROUTE6:
+                from vllm.model_executor.kernels.v41slimr_bind import gate6
+
+                gate6(x, weight, result)
+                return result
             if envs.VLLM_V41_RETRY_GATE6:
                 from vllm.model_executor.kernels.v41retry_bind import gate6
 
@@ -360,7 +365,21 @@ def _split_sinkhorn(
     tl.store(comb + row * 16 + location, value)
 
 
-def hc_mixes(residual, fn, scale, base, *, norm_eps=1e-20, hc_eps=1e-6, iters=20):
+def _part_projection(x, weight, part, eps):
+    """fp32_projection(x, weight, normalized=True)[part] for a prompt chunk, where
+    only the rows of `part` hold values. cuBLAS picks its order of sums from the
+    row count, so the multiply keeps the whole chunk's shape; other rows are
+    computed from whatever the buffer holds and dropped."""
+    if x.shape[0] <= multi_rows.row_cap(_ROW_MAX) or x.dtype != torch.float32:
+        raise ValueError("a part of a V4.1 projection needs an FP32 prompt chunk")
+    result = F.linear(x, weight.float())[part]
+    rows = x[part]
+    return result * torch.rsqrt(rows.square().mean(-1, keepdim=True) + eps)
+
+
+def hc_mixes(
+    residual, fn, scale, base, *, norm_eps=1e-20, hc_eps=1e-6, iters=20, part=None
+):
     if (
         residual.ndim != 3
         or residual.shape[1] != 4
@@ -376,7 +395,11 @@ def hc_mixes(residual, fn, scale, base, *, norm_eps=1e-20, hc_eps=1e-6, iters=20
         raise ValueError(
             "V4.1 mHC requires four floating streams and FP32 coefficients"
         )
-    mixes = fp32_projection(residual.flatten(1), fn, normalized=True, eps=norm_eps)
+    if part is None:
+        mixes = fp32_projection(residual.flatten(1), fn, normalized=True, eps=norm_eps)
+    else:
+        mixes = _part_projection(residual.flatten(1), fn, part, norm_eps)
+        residual = residual[part]
     pre = torch.empty(residual.shape[0], 4, device=residual.device, dtype=torch.float32)
     post, comb = (
         torch.empty_like(pre),

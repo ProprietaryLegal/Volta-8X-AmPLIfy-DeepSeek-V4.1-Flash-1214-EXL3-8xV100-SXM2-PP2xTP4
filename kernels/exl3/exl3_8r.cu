@@ -483,7 +483,7 @@ template<int MT, int Split>
 void run(cudaStream_t stream, const uint32_t* tr, const half* scales,
          const int64_t* offsets, const int* bits, const int* local,
          const half* x, const int* ids, const float* weights, half* result,
-         uint8_t* scratch, int rows) {
+         uint8_t* scratch, int rows, int held) {
   const int s = TOP * rows;
   const int nt = min(s, E + (s - 1) / MT);
   int* route = reinterpret_cast<int*>(scratch);
@@ -499,8 +499,8 @@ void run(cudaStream_t stream, const uint32_t* tr, const half* scales,
   float* yu = yg + Split*s*I;
   half* mid = reinterpret_cast<half*>(yu + Split*s*I);
   float* down = reinterpret_cast<float*>(xg); // gate/up no longer need their inputs
-  const half* up = scales + E*PITCH;
-  const half* d = up + E*PITCH;
+  const half* up = scales + held*PITCH;
+  const half* d = up + held*PITCH;
   constexpr int threads = kGlueWarps*32;
   exl3_pre_rows_kernel<<<dim3(glue_blocks(H),s*2),threads,0,stream>>>(
       x, route, exp, scales, xg, H, TOP, s, up, xu);
@@ -523,11 +523,12 @@ extern "C" size_t exl3_scratch(int capacity) {
 }
 
 // Statically sized launches and same-stream storage throughout capture and replay.
-extern "C" int exl3_run(cudaStream_t stream, const uint32_t* tr, const half* scales,
-                        const int64_t* off, const int* bits, const int* local,
-                        const half* x, const int* ids, const float* weights,
-                        half* out, uint8_t* scratch, int capacity, int tokens) {
-  if (!exl3_scratch(capacity) || tokens < 1 || tokens > 4096)
+// ``held``: the places of a matrix's scales, all of E or only as many as the card has experts (VLLM_V41_EXL3_HELD).
+extern "C" int exl3_run_held(cudaStream_t stream, const uint32_t* tr, const half* scales,
+                             const int64_t* off, const int* bits, const int* local,
+                             const half* x, const int* ids, const float* weights,
+                             half* out, uint8_t* scratch, int capacity, int tokens, int held) {
+  if (!exl3_scratch(capacity) || tokens < 1 || tokens > 4096 || held < 1 || held > E)
     return cudaErrorInvalidValue;
   for (int t = 0; t < tokens; t += capacity) {
     int rows = min(capacity, tokens - t);
@@ -535,11 +536,18 @@ extern "C" int exl3_run(cudaStream_t stream, const uint32_t* tr, const half* sca
     // Only decode invocations split K across four blocks.
     if (tokens <= 6)
       run<8,4>(stream,tr,scales,off,bits,local,x+t*H,ids+t*TOP,weights+t*TOP,
-               out+t*H,scratch,rows);
+               out+t*H,scratch,rows,held);
     else
       run<32,1>(stream,tr,scales,off,bits,local,x+t*H,ids+t*TOP,weights+t*TOP,
-                out+t*H,scratch,rows);
+                out+t*H,scratch,rows,held);
     if (auto error = cudaGetLastError(); error != cudaSuccess) return error;
   }
   return cudaSuccess;
+}
+
+extern "C" int exl3_run(cudaStream_t stream, const uint32_t* tr, const half* scales,
+                        const int64_t* off, const int* bits, const int* local,
+                        const half* x, const int* ids, const float* weights,
+                        half* out, uint8_t* scratch, int capacity, int tokens) {
+  return exl3_run_held(stream, tr, scales, off, bits, local, x, ids, weights, out, scratch, capacity, tokens, E);
 }

@@ -29,6 +29,7 @@ from vllm.tokenizers import TokenizerLike
 from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
 from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.token_i32 import TokenIds
 
 logger = init_logger(__name__)
 
@@ -107,6 +108,11 @@ class InputProcessor:
                 from vllm.v1.core.sched.v41_multi_seq import store_request
 
                 store_request(params.extra_args)
+            if params.extra_args and "think_twice" in params.extra_args:
+                # Refused if it is no yes or no, or asks for an add-on that is not there.
+                from vllm.v1.core.sched.v41_twice import check
+
+                check(params.extra_args, envs.VLLM_V41_TWICE)
 
             if params.thinking_token_budget is not None:
                 if (
@@ -476,7 +482,11 @@ class InputProcessor:
                         )
 
         if prompt_ids and tokenizer is not None:
-            max_input_id = max(prompt_ids, default=0)
+            max_input_id = (
+                int(prompt_ids.i32.max())  # VLLM_V41_TOKEN_I32
+                if isinstance(prompt_ids, TokenIds)
+                else max(prompt_ids, default=0)
+            )
 
             # NOTE: tokenizer.max_token_id is the tokenizer’s vocab size while
             # self.model_config.get_vocab_size() is the model’s vocab size.

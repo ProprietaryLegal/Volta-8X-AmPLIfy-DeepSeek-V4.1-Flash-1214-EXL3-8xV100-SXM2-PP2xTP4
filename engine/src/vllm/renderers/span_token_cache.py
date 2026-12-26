@@ -23,12 +23,16 @@ cache's (ENTRIES, MIN_REUSE). One cache per tokenizer object.
 from __future__ import annotations
 
 import atexit
+import sys
 import threading
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable
 
 from vllm.logger import init_logger
+from vllm.v1.token_i32 import FixedIds, TokenIds, as_i32
+from vllm.v1.token_i32 import enabled as token_i32_enabled
+from vllm.v1.token_i32 import once as token_ids_once
 
 from .prefix_token_cache import (
     ENTRIES, KNOB, MIN_REUSE, _PREFIX_RAM, common_prefix_len, copy_ids, store_ids,
@@ -38,13 +42,15 @@ logger = init_logger(__name__)
 
 
 class _Entry:
-    __slots__ = ("text", "spans", "ends", "ids", "marks")
+    __slots__ = ("text", "spans", "ends", "ids", "marks", "i32")
 
     def __init__(self, text: str, spans: tuple, ids: list[int], marks: list[int]):
         self.text = text            # immutable text, separate span snapshot
         self.spans = spans          # ((start, end), ...) of the template's control tokens
         self.ends = [e for _, e in spans]
-        self.ids = store_ids(ids)
+        # VLLM_V41_IDS_ONCE: the list itself, which nobody may change; else a copy of it.
+        self.ids = ids if isinstance(ids, FixedIds) else store_ids(ids)
+        self.i32 = as_i32(ids) if token_i32_enabled() else None  # the ids once more, as one array
         self.marks = marks          # token index of each span's control id
 
 
@@ -58,6 +64,21 @@ class SpanTokenCache:
         self._lock = threading.Lock()
         self.stats = {"hits": 0, "misses": 0, "tokens_reused": 0, "tokens_encoded": 0, "evictions": 0,
                       "different": 0}
+
+    def _continued(self, text: str, spans: tuple, goes_on_from: tuple | None):
+        """_best for a prompt that was rendered on from a kept one (VLLM_V41_KEPT_CHAT, encoding_1214_kept.py): (that prompt,
+        the characters and the spans taken over from it). They are equal without a look, so only what follows is compared."""
+        if goes_on_from is None:
+            return None
+        old, chars, count = goes_on_from
+        for key, e in self._entries.items():
+            if e.text is old:
+                n = chars + common_prefix_len(text[chars:], e.text[chars:])
+                m = count + common_prefix_len(spans[count:], e.spans[count:])
+                j = bisect_right(e.ends, n, 0, m) - 1
+                if j >= 0 and e.marks[j] >= MIN_REUSE:
+                    return key, e, j, j == len(e.spans) - 1
+        return None
 
     def _best(self, text: str, spans: tuple):
         """(key, entry, span index j, continues) of the usable cut reusing the most ids, or None."""
@@ -92,17 +113,32 @@ class SpanTokenCache:
         # Keep a separate span tuple even if a caller rebinds special_spans.
         text = prompt if _PREFIX_RAM and type(prompt) is self._prompt_type else str(prompt)
         spans = tuple(prompt.special_spans)
+        goes_on_from = getattr(prompt, "goes_on_from", None)
+        if goes_on_from is not None:
+            prompt.goes_on_from = None  # the old prompt is not held any longer than the cache holds it
         with self._lock:
-            found = self._best(text, spans)
+            found = self._continued(text, spans, goes_on_from) or self._best(text, spans)
             if found is not None:
                 key, e, j, continues = found
                 c, t = e.spans[j][0], e.marks[j]
-                head = copy_ids(e.ids, t)
+                head = None if e.i32 is not None else copy_ids(e.ids, t)
+                old = e.ids  # one name in each thread that found this entry
                 head_marks = e.marks[:j]
         if found is not None:
             tail = self._prompt_type(text[c:], tuple((s - c, x - c) for s, x in spans[j:]))
             tail_ids, tail_marks = self._encode(tail)
-            if _PREFIX_RAM:
+            if isinstance(old, FixedIds):  # VLLM_V41_IDS_ONCE
+                logger.info_once("VLLM_V41_IDS_ONCE=1 ran: a chat's ids went on in the list of its last request", scope="process", key="VLLM_V41_IDS_ONCE")
+                if continues and (max_length is None or t + len(tail_ids) <= max_length):
+                    with self._lock:
+                        if self._entries.get(key) is e:  # the entry goes, as below; its list may go on as the new one
+                            del self._entries[key]
+                            e.ids = None
+                # Held by this name alone (the 2: the name and the question): the request it was made for is over.
+                ids = old.grow(t, tail_ids) if sys.getrefcount(old) == 2 else FixedIds.grown(old, t, tail_ids)
+            elif head is None:  # VLLM_V41_TOKEN_I32
+                ids = TokenIds.join(tuple(old), e.i32, t, tail_ids)
+            elif _PREFIX_RAM:
                 head.extend(tail_ids)
                 ids = head
             else:
@@ -118,6 +154,8 @@ class SpanTokenCache:
                     self.stats["tokens_encoded"] += len(ids) - t
                 return ids, t, new
         ids, marks = self._encode(prompt)
+        if token_i32_enabled():
+            ids = (FixedIds if token_ids_once() else TokenIds)(ids, as_i32(ids))
         if max_length is not None and len(ids) > max_length:
             # today's call with its own truncation; not stored (the result is not this prompt's ids)
             ids = list(full_call())

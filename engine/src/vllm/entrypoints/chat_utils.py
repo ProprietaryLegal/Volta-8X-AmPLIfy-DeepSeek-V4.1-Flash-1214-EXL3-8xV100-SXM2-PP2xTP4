@@ -39,6 +39,7 @@ from typing_extensions import Required, TypedDict, override
 
 from vllm import envs
 from vllm.config import ModelConfig
+from vllm.entrypoints.kept_chat import KeptChats
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
 from vllm.logger import init_logger
@@ -1911,18 +1912,24 @@ async def parse_chat_messages_async(
     content_format: ChatTemplateContentFormat,
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
+    kept: KeptChats | None = None,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
     MultiModalUUIDDict | None,
 ]:
+    """kept: VLLM_V41_KEPT_CHAT, from a renderer that asks for one content format only."""
     conversation: list[ConversationMessage] = []
     mm_tracker = AsyncMultiModalItemTracker(
         model_config,
         media_io_kwargs=media_io_kwargs,
     )
+    fresh: list[tuple[ChatCompletionMessageParam, list[ConversationMessage]]] = []
 
     for msg in messages:
+        if kept is not None and (known := kept.made(msg)) is not None:
+            conversation.extend(known)
+            continue
         sub_messages = _parse_chat_message_content(
             msg,
             mm_tracker,
@@ -1936,8 +1943,20 @@ async def parse_chat_messages_async(
         )
 
         conversation.extend(sub_messages)
+        if kept is not None:
+            fresh.append((msg, sub_messages))
 
-    _postprocess_messages(conversation)
+    if kept is None:
+        _postprocess_messages(conversation)
+    else:
+        _postprocess_messages([made for _, parsed in fresh for made in parsed])
+        for msg, parsed in fresh:
+            content = msg.get("content")
+            if not isinstance(content, list) or all(
+                isinstance(part, dict) and part.get("type") == "text"
+                for part in content
+            ):
+                kept.keep(msg, parsed)
 
     mm_data, mm_uuids = await mm_tracker.resolve_items()
 

@@ -100,6 +100,7 @@ def _namespace(sim):
         _PRED_STATS=False,
         _PREFETCH_HINTS=False,
         _PP_BOUNDARY_SIM=sim,
+        _PrefillRows=object,  # only named in a signature here
     )
 
 

@@ -1,5 +1,8 @@
-# The converted files. dense.gguf and engram.bin are the ones this build was measured with. index.json says which card holds which
-# expert, as convert/experts.py finds it from the public weights; ours came from a count of our own, which we do not publish.
+# The other files of the model. index.json says which card holds which expert, exl3_moe_plan.json how many bits each has, index-y.json and index-p.json which experts lie in no part.
 ed5346ee0d75d8f7b9cfadc0f84eb16de765e5f90761fe7b39cab32616e1455f  dense.gguf
 0ca7261c5f544eb63a3e0f86abec5956a17e729bdee5a016d8e89b9713883488  engram.bin
-db2e19498e3fe2d69b8d05e702b6223040392e2f5d205b0c008bbb08ecef5bad  index.json
+1a51fa251ae9c1bbff211a389b42ba45cd6d2031c2181397572dc588a79e6e91  index.json
+4add77bd14e767d3c6ac1d097957f3d64793cb6d30b062466c8540ca5f158918  exl3_moe_plan.json
+a93aaf424af9cf2e0ed991bd609641c31cf0e19796df56b0d12724f7794c5ba6  index-y.json
+ce150fcb0ca8418e44f0c50580cb4a95ef3e552bdb7d7784f7cd447b72e2add3  index-p.json
+39e73c626125f427e1d7a07a49ec41ee2574306b453abb8aa5d1df7d587d8d6e  coarse-head/guess6.pt

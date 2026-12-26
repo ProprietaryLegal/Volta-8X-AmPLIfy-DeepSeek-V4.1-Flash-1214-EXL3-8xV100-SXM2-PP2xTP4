@@ -19,6 +19,7 @@ from functools import cached_property, partial
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Lock as LockType
+from multiprocessing.util import Finalize
 from threading import Thread
 from typing import Any, cast
 
@@ -61,12 +62,26 @@ from vllm.utils.system_utils import (
     set_process_title,
 )
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.core.sched.v41_read_slices import Part
 from vllm.v1.executor.abstract import Executor, FailureCallback
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
-from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
-from vllm.v1.worker.worker_base import WorkerWrapperBase
+from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, LateOutput, ModelRunnerOutput
+from vllm.v1.worker.worker_base import AfterTheStep, WorkerWrapperBase
 
 logger = init_logger(__name__)
+
+
+def seconds_to_finish() -> float:
+    """What the cards are given, after an error, for the steps they hold:
+    two prompt chunks take about a second and a half. A launch of exl3_one may stand still for ten seconds before it
+    gives up, and one that began just before it for ten more."""
+    return 25.0 if os.environ.get("VLLM_V41_EXL3_ONE") == "1" else 2.5
+
+
+# A stop that was asked for: what the cards are given to end their steps, and what the engine may take in all, from
+# the word to its last worker's end. Whoever asked waits that long and then ends every process (engine/utils.py).
+SECONDS_TO_FINISH = 70.0
+SECONDS_TO_END = 90.0
 
 
 class FutureWrapper(Future):
@@ -104,6 +119,8 @@ class FutureWrapper(Future):
 
 class MultiprocExecutor(Executor):
     supports_pp: bool = True
+    # Why it is_failed: what a step says that still waits or comes later
+    failure: str = "Executor failed."
 
     def __init__(self, vllm_config: VllmConfig, monitor_workers: bool = True):
         self.monitor_workers = monitor_workers
@@ -112,7 +129,10 @@ class MultiprocExecutor(Executor):
     def _init_executor(self) -> None:
         # Call self.shutdown at exit to clean up
         # and ensure workers will be terminated.
+        self._ending = threading.Lock()
         self._finalizer = weakref.finalize(self, self.shutdown)
+        # Before multiprocessing ends the workers one by one
+        Finalize(None, self._end_unasked, exitpriority=0)
         self.is_failed = False
         self.failure_callback: FailureCallback | None = None
 
@@ -283,7 +303,10 @@ class MultiprocExecutor(Executor):
                     if uw.death_writer is not None:
                         uw.death_writer.close()
                         uw.death_writer = None
-                self._ensure_worker_termination([uw.proc for uw in unready_workers])
+                # Also one whose start was cut short before it was recorded
+                self._ensure_worker_termination(
+                    [p for p in multiprocessing.active_children() if p.name.startswith("VllmWorker-")]
+                )
 
         self.output_rank = self._get_output_rank()
 
@@ -310,22 +333,23 @@ class MultiprocExecutor(Executor):
         workers = self.workers
         self_ref = weakref.ref(self)
 
-        # Monitors worker process liveness. If any die unexpectedly,
-        # logs an error, shuts down the executor and invokes the failure
-        # callback to inform the engine.
+        # Waits for the first worker that tells of an error in a step or
+        # whose process ends unexpectedly. Logs it, ends the workers and
+        # invokes the failure callback to inform the engine.
         def monitor_workers():
-            sentinels = [h.proc.sentinel for h in workers]
-            died = multiprocessing.connection.wait(sentinels)
+            signs = {h.error_reader: h for h in workers}
+            signs |= {h.proc.sentinel: h for h in workers}
+            first = signs[multiprocessing.connection.wait(list(signs))[0]]
             _self = self_ref()
             if not _self or getattr(_self, "shutting_down", False):
                 logger.debug("MultiprocWorkerMonitor: shutdown already initiated")
                 return
-            _self.is_failed = True
-            proc_name = next(h.proc.name for h in workers if h.proc.sentinel == died[0])
-            logger.error(
-                "Worker proc %s died unexpectedly, shutting down executor.", proc_name
-            )
-            _self.shutdown()
+            why = f"Worker proc {first.proc.name} died unexpectedly"
+            with suppress(EOFError):  # it died without a word
+                if first.error_reader.poll():
+                    why = f"Worker proc {first.proc.name} failed with error '{first.error_reader.recv()}'"
+            logger.error("%s, shutting down executor.", why)
+            _self.end_after_error(why)
             callback = _self.failure_callback
             if callback is not None:
                 _self.failure_callback = None
@@ -348,10 +372,16 @@ class MultiprocExecutor(Executor):
     def execute_model(  # type: ignore[override]
         self, scheduler_output: SchedulerOutput, non_block: bool = False
     ) -> ModelRunnerOutput | None | Future[ModelRunnerOutput | None]:
+        step = scheduler_output.v41_read
+        reply_rank = self.output_rank
+        if isinstance(step, Part) and step.out is None:
+            # VLLM_V41_READ_SLICES: no board samples in this step; the first
+            # one that works in it says when its part is done.
+            reply_rank = self._first_rank_of_stage(step.answer)
         return self.collective_rpc(
             "execute_model",
             args=(scheduler_output,),
-            unique_reply_rank=self.output_rank,
+            unique_reply_rank=reply_rank,
             non_block=non_block,
             timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
             kv_output_aggregator=self.kv_output_aggregator,
@@ -394,7 +424,7 @@ class MultiprocExecutor(Executor):
             "collective_rpc should not be called on follower node"
         )
         if self.is_failed:
-            raise RuntimeError("Executor failed.")
+            raise RuntimeError(self.failure)
 
         deadline = None if timeout is None else time.monotonic() + timeout
         kwargs = kwargs or {}
@@ -428,6 +458,10 @@ class MultiprocExecutor(Executor):
                     status, result = mq.dequeue(timeout=dequeue_timeout)
                 except TimeoutError as e:
                     raise TimeoutError(f"RPC call to {method} timed out.") from e
+                except RuntimeError as e:
+                    if self.is_failed:  # the queue was shut while we waited
+                        raise RuntimeError(self.failure) from e
+                    raise
                 if status != WorkerProc.ResponseStatus.SUCCESS:
                     raise RuntimeError(
                         f"Worker failed with error '{result}', please check the"
@@ -480,14 +514,69 @@ class MultiprocExecutor(Executor):
             for p in active_procs():
                 p.kill()
 
+    def end_after_error(self, why: str) -> None:
+        if not self.is_failed:
+            self.failure = why
+            self.is_failed = True  # from here collective_rpc sends nothing more
+        self.shutdown()
+
+    def _end_unasked(self) -> None:
+        """This process leaves and nobody has ended the workers: it failed, or was stopped, during the start. They may
+        be in the middle of the warm-up, so "nobody launches any more" takes a signal that suspends them."""
+        workers = getattr(self, "workers", None)
+        if not workers or getattr(self, "shutting_down", False):
+            return
+        for w in workers:
+            if w.proc.is_alive():
+                os.kill(w.proc.pid, signal.SIGSTOP)
+        self.end_after_error("The engine left during its start.")
+
+    def _finish(self) -> None:
+        """An end that was asked for. Every step has its answer, but an answer is not the end of a step: the last
+        board's word does not wait for the first board's cards. No worker leaves before all have said here that they are done."""
+        began = time.monotonic()
+        try:
+            self.collective_rpc("finish", timeout=SECONDS_TO_FINISH)
+        except (RuntimeError, TimeoutError) as e:
+            logger.exception("A worker did not finish; the workers are ended as after an error.")
+            self.failure, self.is_failed = str(e), True
+            return
+        logger.info("Stop: the cards have finished (%.1f s).", time.monotonic() - began)
+
+    @staticmethod
+    def _end_together(worker_procs: list[BaseProcess]) -> None:
+        """After an error. The workers' cards read each other's memory: if one worker is gone while a neighbour's
+        launch still runs, that launch reads an address that is no longer there, a card error (Xid 31). So nobody launches any more (the engine sends nothing, the worker that failed takes no more
+        steps), then the cards finish what they hold, then all workers end at one stroke."""
+        time.sleep(seconds_to_finish())
+        for proc in worker_procs:
+            proc.kill()
+        gone_by = time.monotonic() + 10
+        for proc in worker_procs:
+            proc.join(max(0.0, gone_by - time.monotonic()))
+        if there := [proc.name for proc in worker_procs if proc.is_alive()]:
+            logger.error("Still there 10 s after SIGKILL, their cards' memory with them: %s", ", ".join(there))
+        else:
+            logger.info("All %d workers have ended together.", len(worker_procs))
+
     def shutdown(self):
         """Properly shut down the executor and its workers"""
+        # The monitor's thread and the engine may both come here after an
+        # error; whoever is second waits until the workers have ended.
+        with self._ending:
+            self._shutdown()
+
+    def _shutdown(self):
         if not getattr(self, "shutting_down", False):
             logger.debug("Triggering shutdown of workers")
             self.shutting_down = True
 
             # Make sure all the worker processes are terminated first.
             if workers := getattr(self, "workers", None):
+                if not self.is_failed and self.rpc_broadcast_mq is not None:
+                    self._finish()
+                if self.is_failed:
+                    self._end_together([w.proc for w in workers])
                 for w in workers:
                     # Close death_writer to signal child processes to exit
                     if w.death_writer is not None:
@@ -521,6 +610,9 @@ class MultiprocExecutor(Executor):
             return max(2, self.scheduler_config.sm70_queue_depth())
         return pp_size
 
+    def _first_rank_of_stage(self, stage: int) -> int:
+        return stage * (self.world_size // self.parallel_config.pipeline_parallel_size)
+
     def _get_output_rank(self) -> int:
         # Only returns ModelRunnerOutput from TP rank=0 and PP rank=-1
         # (the first TP worker of the last PP stage).
@@ -549,6 +641,7 @@ class UnreadyWorkerProcHandle:
     proc: BaseProcess
     rank: int
     ready_pipe: Connection
+    error_reader: Connection
     death_writer: Connection | None = None
 
 
@@ -562,6 +655,8 @@ class WorkerProcHandle:
     # the peer worker process i writes to MQ
     # `peer_worker_response_mqs[i]`
     peer_worker_response_mqs: list[MessageQueue | None]
+    # What the worker says when a step raises on it
+    error_reader: Connection
     death_writer: Connection | None = None
 
     @classmethod
@@ -576,6 +671,7 @@ class WorkerProcHandle:
             rank=unready_handle.rank,
             worker_response_mq=worker_response_mq,
             peer_worker_response_mqs=peer_worker_response_mqs,
+            error_reader=unready_handle.error_reader,
             death_writer=unready_handle.death_writer,
         )
 
@@ -586,6 +682,8 @@ class WorkerProc:
     READY_STR = "READY"
     rpc_broadcast_mq: MessageQueue | None
     worker_response_mq: MessageQueue | None
+    # To the executor that started this process; an actor of Ray has none.
+    error_pipe: Connection | None = None
 
     def _init_message_queues(
         self, input_shm_handle: Handle, vllm_config: VllmConfig
@@ -675,7 +773,8 @@ class WorkerProc:
 
         scheduler_config = vllm_config.scheduler_config
         self.use_async_scheduling = scheduler_config.async_scheduling
-        if self.use_async_scheduling:
+        self.late_answers = envs.VLLM_V41_READ_SLICES != "0"
+        if self.use_async_scheduling or self.late_answers:
             self.async_output_queue: queue.Queue = queue.Queue()
             self.async_output_copy_thread = Thread(
                 target=self.async_output_busy_loop,
@@ -713,6 +812,8 @@ class WorkerProc:
         ready_reader, ready_writer = context.Pipe(duplex=False)
         # Death pipe to let child detect parent process exit
         death_reader, death_writer = context.Pipe(duplex=False)
+        # Error pipe to tell the parent of an exception in a step
+        error_reader, error_writer = context.Pipe(duplex=False)
         if inherited_fds is not None:
             inherited_fds = inherited_fds.copy()
             inherited_fds.extend((ready_reader.fileno(), death_writer.fileno()))
@@ -724,6 +825,7 @@ class WorkerProc:
             "input_shm_handle": input_shm_handle,
             "ready_pipe": ready_writer,
             "death_pipe": death_reader,
+            "error_pipe": error_writer,
             "shared_worker_lock": shared_worker_lock,
             "is_driver_worker": is_driver_worker,
             # Have the worker close parent end of this worker's pipes too
@@ -746,9 +848,10 @@ class WorkerProc:
         # Close child ends of pipes here in the parent
         ready_writer.close()
         death_reader.close()
+        error_writer.close()
         # Keep death_writer open in parent - when parent exits,
         # death_reader in child will get EOFError
-        return UnreadyWorkerProcHandle(proc, rank, ready_reader, death_writer)
+        return UnreadyWorkerProcHandle(proc, rank, ready_reader, error_reader, death_writer)
 
     @staticmethod
     def wait_for_response_handle_ready(
@@ -834,6 +937,10 @@ class WorkerProc:
                 for mq in queues_to_shutdown:
                     if mq is not None:
                         mq.shutdown()
+                # A worker that is still here then waits for a neighbour that has gone, and nobody is left to end it.
+                last = threading.Timer(SECONDS_TO_END, os.kill, (os.getpid(), signal.SIGKILL))
+                last.daemon = True  # it ends with the process
+                last.start()
             except Exception as e:
                 logger.warning("Death monitoring error: %s", e)
 
@@ -874,6 +981,7 @@ class WorkerProc:
         worker = None
         ready_writer = kwargs.pop("ready_pipe")
         death_pipe = kwargs.pop("death_pipe", None)
+        error_pipe = kwargs.pop("error_pipe", None)
 
         # Close inherited pipes from parent (incl. other worker pipes)
         # Explicitly passing in existing pipes and closing them makes the pipe
@@ -895,11 +1003,18 @@ class WorkerProc:
             )
 
             worker = WorkerProc(*args, **kwargs)
+            worker.error_pipe = error_pipe
             assert worker.worker_response_mq is not None
             if kwargs["vllm_config"].parallel_config.numa_bind:
                 numa_utils.log_current_affinity_state(f"Worker_{worker.rank}")
 
             worker.monitor_death_pipe(death_pipe, shutdown_requested)
+
+            # From here only the engine ends this worker, by the pipe above, which also tells of the engine's own end:
+            # the other cards read this one's memory. A stop sent to the whole
+            # process group reaches every worker too; one that left by itself in a step left the engine waiting.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
 
             # Send READY once we know everything is loaded
             ready_writer.send(
@@ -964,7 +1079,12 @@ class WorkerProc:
         converted to a FAILURE response.
         """
         if isinstance(output, AsyncModelRunnerOutput):
-            output = output.get_output()
+            try:
+                output = output.get_output()
+            except Exception as e:
+                # On the thread that sends late answers nobody else would hear of it.
+                logger.exception("WorkerProc hit an exception in a late answer.")
+                output = e
 
         if isinstance(output, Exception):
             result = (WorkerProc.ResponseStatus.FAILURE, str(output))
@@ -979,6 +1099,13 @@ class WorkerProc:
         enqueued directly to the worker_response_mq.
         """
         if self.use_async_scheduling:
+            self.async_output_queue.put(output)
+        elif self.late_answers and (
+            isinstance(output, LateOutput) or self.async_output_queue.unfinished_tasks
+        ):
+            # VLLM_V41_READ_SLICES: the worker goes on while the card runs a
+            # part. Answers keep the order of the steps: whatever comes behind
+            # one that still waits goes the same way.
             self.async_output_queue.put(output)
         else:
             self.enqueue_output(output)
@@ -1000,6 +1127,21 @@ class WorkerProc:
         while True:
             output = self.async_output_queue.get()
             self.enqueue_output(output)
+            self.async_output_queue.task_done()
+
+    def _step_failed(self, e: Exception) -> None:
+        """A step raised here. The engine waits for one worker's answer; from any other it hears through the pipe, or
+        it would wait for ever for a board that waits for this one. This worker holds half a step: it takes no other
+        and stays until the executor ends all workers, for its neighbours' cards may still read its memory. After a
+        whole step it takes the few that are already sent: the other boards' cards wait for its part in them."""
+        if self.error_pipe is None:
+            return
+        self.error_pipe.send(str(e))
+        if isinstance(e, AfterTheStep):
+            return
+        assert self.rpc_broadcast_mq is not None
+        while True:
+            self.rpc_broadcast_mq.dequeue(indefinite=True)
 
     def worker_busy_loop(self):
         """Main busy loop for Multiprocessing Workers"""
@@ -1024,6 +1166,8 @@ class WorkerProc:
                 # string, only for logging purpose.
                 if output_rank is None or self.rank == output_rank:
                     self.handle_output(e)
+                if output_rank is not None:
+                    self._step_failed(e)
                 continue
 
             if output_rank is None or self.rank == output_rank:

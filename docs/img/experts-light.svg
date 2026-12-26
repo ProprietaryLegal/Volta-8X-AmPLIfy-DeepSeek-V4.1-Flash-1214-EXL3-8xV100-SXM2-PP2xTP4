@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="320" viewBox="0 0 880 320" role="img" aria-label="How many of the 15,360 routed experts are kept in the original 4-bit form and how many are in EXL3 at each width">
+<rect width="880" height="320" fill="#fcfcfb"/>
+<text x="24.0" y="34.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="18" fill="#1a1a19" text-anchor="start" font-weight="600">What the 15,360 routed experts are stored as</text>
+<text x="24.0" y="57.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#5c5b56" text-anchor="start" font-weight="normal">Chosen by how often public text asks for an expert and by what a smaller form would lose</text>
+<text x="228.0" y="96.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#1a1a19" text-anchor="end" font-weight="normal">DeepSeek's own 4-bit form</text>
+<path d="M240,80 H736.0 q4.0,0 4.0,4 V98 q0,4 -4.0,4 H240 Z" fill="#2a78d6"/>
+<text x="748.0" y="96.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#1a1a19" text-anchor="start" font-weight="normal">7,449 (48 %)</text>
+<text x="228.0" y="130.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#1a1a19" text-anchor="end" font-weight="normal">EXL3, 4 bits</text>
+<path d="M240,114 H241.7 q1.7,0 1.7,4 V132 q0,4 -1.7,4 H240 Z" fill="#9cc1ec"/>
+<text x="251.4" y="130.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#1a1a19" text-anchor="start" font-weight="normal">50</text>
+<text x="228.0" y="164.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#1a1a19" text-anchor="end" font-weight="normal">EXL3, 3 and 4 bits</text>
+<path d="M240,148 H282.8 q4.0,0 4.0,4 V166 q0,4 -4.0,4 H240 Z" fill="#9cc1ec"/>
+<text x="294.8" y="164.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#1a1a19" text-anchor="start" font-weight="normal">697 (5 %)</text>
+<text x="228.0" y="198.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#1a1a19" text-anchor="end" font-weight="normal">EXL3, 3 bits</text>
+<path d="M240,182 H356.4 q4.0,0 4.0,4 V200 q0,4 -4.0,4 H240 Z" fill="#9cc1ec"/>
+<text x="368.4" y="198.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#1a1a19" text-anchor="start" font-weight="normal">1,794 (12 %)</text>
+<text x="228.0" y="232.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#1a1a19" text-anchor="end" font-weight="normal">EXL3, 2 and 3 bits</text>
+<path d="M240,216 H313.6 q4.0,0 4.0,4 V234 q0,4 -4.0,4 H240 Z" fill="#9cc1ec"/>
+<text x="325.6" y="232.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#1a1a19" text-anchor="start" font-weight="normal">1,156 (8 %)</text>
+<text x="228.0" y="266.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#1a1a19" text-anchor="end" font-weight="normal">EXL3, 2 bits</text>
+<path d="M240,250 H518.9 q4.0,0 4.0,4 V268 q0,4 -4.0,4 H240 Z" fill="#9cc1ec"/>
+<text x="530.9" y="266.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#1a1a19" text-anchor="start" font-weight="normal">4,214 (27 %)</text>
+<text x="24.0" y="304.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" fill="#5c5b56" text-anchor="start" font-weight="normal">The first number of a width is for the two matrices that read the input, the second for the one that writes the output.</text>
+</svg>

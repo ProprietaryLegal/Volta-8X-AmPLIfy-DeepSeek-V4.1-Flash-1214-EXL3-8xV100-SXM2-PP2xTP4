@@ -50,6 +50,9 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     resolve_kv_cache_block_sizes,
 )
+from vllm.v1 import v41_four_alike
+from vllm.v1.v41_round_clock import Host, RoundClock, round_clock
+from vllm.v1.core.sched import v41_read_slices as read_slices
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.engine import (
@@ -81,6 +84,9 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.token_i32 import ChainCache
+from vllm.v1.token_i32 import enabled as token_i32_enabled
+from vllm.v1.token_i32 import once as token_ids_once
 from vllm.v1.utils import IterationDetails, compute_iteration_details
 from vllm.version import __version__ as VLLM_VERSION
 
@@ -236,6 +242,8 @@ class EngineCore:
     # VLLM_V41_PP_LOOP_STATS=N (diagnostic; 0: off, nothing below is touched).
     _v41_loop_stats_every: int = 0
     _v41_loop_stats: "V41LoopStats | None" = None
+    # VLLM_V41_ROUND_CLOCK, for measuring.
+    _v41_round_clock: RoundClock | None = None
 
     def _v41_loop_event(self, event: str) -> None:
         """VLLM_V41_PP_LOOP_STATS: one of the loop's events between a token
@@ -292,6 +300,7 @@ class EngineCore:
         self._v41_answer_no_sleep = no_sleep
         self._v41_loop_stats_every = v41_loop_stats_every()
         self._v41_loop_stats = None
+        self._v41_round_clock = round_clock("engine")
         if self._v41_loop_stats_every:
             if self.batch_queue is None:
                 raise ValueError(
@@ -448,12 +457,14 @@ class EngineCore:
             self.request_block_hasher = get_request_block_hasher(
                 hash_block_size, caching_hash_fn
             )
+        self._v41_chains = ChainCache(hash_block_size) if token_i32_enabled() else None
 
         self.step_fn = (
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         self.async_scheduling = vllm_config.scheduler_config.async_scheduling
         self._init_v41_loop_switches()
+        self._init_v41_read_slices()
 
         self.aborts_queue = queue.Queue[list[str]]()
 
@@ -474,6 +485,10 @@ class EngineCore:
     def v41_store_admin(self, action: str, key: str | None) -> dict:
         """VLLM_V41_STORE admin: the API's /v41/store routes."""
         return self.scheduler.v41_store_admin(action, key)
+
+    def v41_twice_admin(self, action: str) -> dict:
+        """VLLM_V41_TWICE: the API's /v41/think-twice route."""
+        return self.scheduler.v41_twice_admin(action)
 
     def _v41_store_boot(self, kv_cache_config) -> None:
         """VLLM_V41_STORE, before the scheduler is built (imports nothing off):
@@ -846,6 +861,74 @@ class EngineCore:
                     draft_token_ids is not None,
                 )
 
+    # -- VLLM_V41_READ_SLICES (v1/core/sched/v41_read_slices.py) ------------
+    def _init_v41_read_slices(self) -> None:
+        """With the switch on every step is asked for first. The queue then
+        holds the writing chats' rounds and two parts of prompt chunks, more
+        than one step a pipeline stage; its length is the order's to limit."""
+        if getattr(self.scheduler, "_v41_slices", None) is None:
+            return
+        if self.batch_queue is None or self.is_ec_consumer is False or self.is_pooling_model:
+            raise ValueError(f"{read_slices.KNOB} needs pipeline parallelism and a text model")
+        self.batch_queue = deque()
+        self.step_fn = self.step_with_read_slices
+
+    def step_with_read_slices(self) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
+        """One step of the order: today's while no prompt is cut, else the
+        round, the part or the empty step that is due, or the oldest answer."""
+        batch_queue = self.batch_queue
+        assert batch_queue is not None
+        if not self.scheduler.has_requests():
+            return self._v41_take_answer() if batch_queue else (None, False)
+        choice = self.scheduler.v41_next_turn()
+        if isinstance(choice, read_slices.Today):
+            return self.step_with_batch_queue()
+        if isinstance(choice, read_slices.Wait):
+            return self._v41_take_answer()
+        scheduler_output = self.scheduler.schedule()
+        if scheduler_output.pending_structured_output_tokens:
+            raise RuntimeError(
+                f"{read_slices.KNOB}: a step waits for the grammar of an unanswered one, but a "
+                "chat has one step in flight"
+            )
+        with self.log_error_detail(scheduler_output):
+            exec_future = self.model_executor.execute_model(scheduler_output, non_block=True)
+        answered, samples = self.scheduler.v41_answer_of(scheduler_output)
+        if samples:
+            self._fill_structured_output_drafts(answered)
+            future = self.model_executor.sample_tokens(
+                self.scheduler.get_grammar_bitmask(answered), non_block=True
+            )
+        else:
+            future = cast(Future[ModelRunnerOutput], exec_future)
+        batch_queue.appendleft((future, answered, exec_future))
+        return None, True
+
+    def _v41_take_answer(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
+        """Wait for the oldest step's answer and apply it."""
+        batch_queue = self.batch_queue
+        if not batch_queue:
+            raise read_slices.Fault(f"{read_slices.KNOB}: waits for an answer, no step is in flight")
+        future, scheduler_output, exec_future = batch_queue.pop()
+        with (
+            self.log_error_detail(scheduler_output),
+            self.log_iteration_details(scheduler_output),
+        ):
+            model_output = future.result()
+            if model_output is None:
+                exec_future.result()  # raises what execute_model raised
+                raise RuntimeError("unexpected error")
+        self._v41_token_step_answered = scheduler_output.total_num_scheduled_tokens > 0
+        self._process_aborts_queue()
+        outputs = self.scheduler.update_from_output(scheduler_output, model_output)
+        if model_output.v41_multi_seq_drafts is not None:
+            self.scheduler.update_draft_token_ids(model_output.v41_multi_seq_drafts)
+        elif self.use_spec_decode and self._v41_token_step_answered:
+            raise RuntimeError(
+                "VLLM_V41_MULTI_SEQ: a token-bearing step returned no v41_multi_seq_drafts"
+            )
+        return outputs, True
+
     def _v41_spacing_step_ahead(self, scheduler_output: SchedulerOutput) -> bool:
         """VLLM_V41_PP_EMPTY_AHEAD: whether the empty step just queued lets
         the loop schedule again instead of waiting for an answer: only when
@@ -916,6 +999,9 @@ class EngineCore:
                     trace_execute_submit_ms = (
                         time.perf_counter() - trace_execute_t0
                     ) * 1000.0
+            if self._v41_round_clock is not None and scheduler_output.total_num_scheduled_tokens:
+                self._v41_round_clock.host(Host.TOKENS)
+                self._v41_round_clock.round()
             if self._v41_loop_stats is not None:
                 self._v41_loop_event(
                     "tokens" if scheduler_output.total_num_scheduled_tokens else "empty"
@@ -1014,6 +1100,8 @@ class EngineCore:
             scheduler_output.total_num_scheduled_tokens
         )
         if self._v41_token_step_answered:
+            if self._v41_round_clock is not None:
+                self._v41_round_clock.host(Host.ANSWER)
             self._v41_loop_event("answer")
 
         # Before processing the model output, process any aborts that happened
@@ -1388,7 +1476,24 @@ class EngineCore:
                 request.mm_features
             )
 
-        req = Request.from_engine_core_request(request, self.request_block_hasher)
+        if self._v41_chains is not None and request.prompt_i32 is not None:
+            # VLLM_V41_TOKEN_I32: the ids came as one array; a chat that comes
+            # back takes over the hashes of the prompt it continues.
+            chains = self._v41_chains
+            # A request whose prompt grows later (streaming input) edits its lists.
+            lists = request.resumable or not token_ids_once()
+            adopted, continues = chains.adopt(
+                request.prompt_i32, request.cache_salt, chains.plain(request), lists
+            )
+            request.prompt_token_ids = adopted.tokens
+            request.prompt_i32 = None
+            req = Request.from_engine_core_request(
+                request, self.request_block_hasher, adopted
+            )
+            if chains.plain(request) and self.request_block_hasher is not None:
+                chains.store(adopted, request.cache_salt, req.block_hashes, continues)
+        else:
+            req = Request.from_engine_core_request(request, self.request_block_hasher)
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For
@@ -1420,6 +1525,7 @@ class EngineCoreProc(EngineCore):
 
     ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
     addresses: EngineZmqAddresses
+    _v41_halt: v41_four_alike.HaltWatch | None = None  # VLLM_V41_FOUR_ALIKE
 
     @instrument(span_name="EngineCoreProc init")
     def __init__(
@@ -1436,6 +1542,9 @@ class EngineCoreProc(EngineCore):
     ):
         self.input_queue = queue.Queue[tuple[EngineCoreRequestType, Any]]()
         self.output_queue = queue.Queue[tuple[int, EngineCoreOutputs] | bytes]()
+        records = v41_four_alike.folder()
+        if records is not None:
+            self._v41_halt = v41_four_alike.HaltWatch(records)
         executor_fail_callback = lambda: self.input_queue.put_nowait(
             (EngineCoreRequestType.EXECUTOR_FAILED, b"")
         )
@@ -1681,6 +1790,13 @@ class EngineCoreProc(EngineCore):
 
         engine_core: EngineCoreProc | None = None
         signal_callback: SignalCallback | None = None
+
+        def leave_the_start(signum, frame):
+            # Once. A stop sent to the whole process group is followed by the web server's own word.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            raise SystemExit("Asked to end during the start.")
+
+        signal.signal(signal.SIGTERM, leave_the_start)
         try:
             vllm_config: VllmConfig = kwargs["vllm_config"]
             parallel_config: ParallelConfig = vllm_config.parallel_config
@@ -1748,11 +1864,16 @@ class EngineCoreProc(EngineCore):
                 logger.exception("EngineCore failed to start.")
             else:
                 logger.exception("EngineCore encountered a fatal error.")
-                engine_core._send_engine_dead()
+                try:
+                    # Before the clients hear of it: they end this process.
+                    engine_core.model_executor.end_after_error(str(e))
+                finally:
+                    engine_core._send_engine_dead()
             raise e
         finally:
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            # A second word must not cut off the saves; whoever asked limits the time (SECONDS_TO_END).
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
             if signal_callback is not None:
                 signal_callback.stop()
             if engine_core is not None:
@@ -1824,6 +1945,8 @@ class EngineCoreProc(EngineCore):
             self.output_queue.put_nowait(output)
         # Post-step hook.
         self.post_step(model_executed)
+        if self._v41_halt is not None and self._v41_halt.called():
+            self._v41_end_every_request()
 
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
@@ -1895,7 +2018,7 @@ class EngineCoreProc(EngineCore):
             return
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
-            if self._reject_add_in_shutdown(req):
+            if self._reject_add_in_shutdown(req) or self._v41_reject_add(req):
                 return
             self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:
@@ -1920,6 +2043,22 @@ class EngineCoreProc(EngineCore):
             logger.error(
                 "Unrecognized input request type encountered: %s", request_type
             )
+
+    def _v41_end_every_request(self) -> None:
+        """VLLM_V41_FOUR_ALIKE: the four cards of a stage are not alike. Steps under
+        way come to their end; nothing new is sent to a card."""
+        ended = self.scheduler.finish_requests(None, RequestStatus.FINISHED_ERROR)
+        by_client = defaultdict[int, list[str]](list)
+        for req_id, client_index in ended:
+            by_client[client_index].append(req_id)
+        for client_index, req_ids in by_client.items():
+            self._send_error_outputs_to_client(req_ids, client_index)
+
+    def _v41_reject_add(self, request: Request) -> bool:
+        if self._v41_halt is None or not self._v41_halt.stopped:
+            return False
+        self._send_error_outputs_to_client([request.request_id], request.client_index)
+        return True
 
     def _reject_add_in_shutdown(self, request: Request) -> bool:
         if self.shutdown_state == EngineShutdownState.RUNNING:

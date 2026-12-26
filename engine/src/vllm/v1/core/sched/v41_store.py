@@ -136,7 +136,20 @@ class Conversation:
     pass
 
 
-EntryKind = Pinned | Conversation
+@dataclass(frozen=True)
+class Mark:
+    """VLLM_V41_STORE_MARKS: the slot as it stood at a chunk edge inside a
+    cold read. A later prompt with the same first tokens starts exactly there
+    and reads on in the cold read's own chunks. In the conversation pool."""
+
+
+EntryKind = Pinned | Conversation | Mark
+
+
+def kind_name(kind: EntryKind) -> str:
+    if isinstance(kind, Pinned):
+        return "pinned"
+    return "mark" if isinstance(kind, Mark) else "conversation"
 
 
 def pool_of(kind: EntryKind) -> Pool:
@@ -791,6 +804,12 @@ class SaveOp:
 
 
 @dataclass(frozen=True)
+class MarkSaveOp(SaveOp):
+    """VLLM_V41_STORE_MARKS: run after the forward that ends at the chunk edge
+    ``prompt_end``; the request's prompt goes on. The rings are the live ones."""
+
+
+@dataclass(frozen=True)
 class SkipSaveOp:
     """The forward ends a prompt, but its pieces do not fit a budget: no
     entry. Carried so the workers' check (a Save in exactly the steps whose
@@ -881,6 +900,15 @@ class RestoreOp:
 
 
 @dataclass(frozen=True)
+class MarkRestoreOp(RestoreOp):
+    """VLLM_V41_STORE_MARKS: a start at the chunk edge ``at`` == ``prompt_end``."""
+
+    def __post_init__(self) -> None:
+        if self.at != self.prompt_end or self.at % 2:
+            raise ValueError(f"V4.1 store: a mark at {self.prompt_end} cannot start at {self.at}")
+
+
+@dataclass(frozen=True)
 class DropOp:
     """Run by every worker at the start of the step: free the chunks' RAM
     (joining any job that still uses them), and delete this worker's files
@@ -898,6 +926,12 @@ def tokens_bytes(tokens: Sequence[int]) -> bytes:
     from array import array
     import sys
 
+    import numpy as np
+
+    if isinstance(tokens, np.ndarray):  # VLLM_V41_TOKEN_I32
+        if tokens.dtype != np.int32:
+            raise ValueError(f"V4.1 store: token ids of type {tokens.dtype}")
+        return tokens.astype("<i4", copy=False).tobytes()
     data = array("i", tokens)
     if sys.byteorder != "little":
         data.byteswap()
@@ -979,6 +1013,18 @@ class _EvictionOrder:
         self.ram = OrderedDict.fromkeys(c for _, c in ordered)
 
 
+@dataclass(frozen=True)
+class MarkUse:
+    """The marks a request may start from: chunk edges of its own cold read
+    (multiples of ``rows``) that this read would skip up to (at most ``last``)."""
+
+    rows: int
+    last: int
+
+    def allows(self, at: int) -> bool:
+        return at <= self.last and at % self.rows == 0
+
+
 class StoreIndex:
     """The store's index, budgets and eviction (the scheduler is its one
     owner; workers hold bytes and execute ops). Pure: no I/O.
@@ -1048,10 +1094,14 @@ class StoreIndex:
         return self.disk[Pool.PINNED] + self.disk[Pool.CONVERSATION]
 
     # -- lookup -----------------------------------------------------------
-    def lookup(self, tokens: Sequence[int], grain: int) -> NoEntry | TooShort | Candidate:
+    def lookup(
+        self, tokens: Sequence[int], grain: int, marks: MarkUse | None = None
+    ) -> NoEntry | TooShort | Candidate:
         """The longest entry of either kind whose whole prompt the request
         contains (one incremental sha256 over the request's tokens, then the
-        token ids themselves), and H for it."""
+        token ids themselves), and H for it. A mark counts only where
+        ``marks`` allows it; one that does not is passed over, and so is, for
+        a shorter mark, a prompt too short to start from."""
         import hashlib
 
         n = len(tokens)
@@ -1067,20 +1117,27 @@ class StoreIndex:
             entry = self.by_key.get((p, hasher.copy().digest()))
             if entry is not None:
                 found.append(entry)
+        short: TooShort | None = None
         for entry_id in reversed(found):
             record = self.entries[entry_id]
             p = record.entry.prompt_end
+            mark = isinstance(record.entry.kind, Mark)
+            if (short is not None and not mark) or (
+                mark and (marks is None or not marks.allows(p))
+            ):
+                continue
             if tokens_bytes(tokens[:p]) != record.tokens:
                 continue  # a digest collision: compare the ids themselves
-            at = self.restore_at(entry_id, n, grain)
+            at = p if mark else self.restore_at(entry_id, n, grain)
             if isinstance(at, NotRestorable):
-                return TooShort(entry_id, p)
+                short = TooShort(entry_id, p)
+                continue
             on_disk = [c for c in self.entry_chunks(entry_id)
                        if self.chunks[c].chunk.tier is Tier.DISK]
             return Candidate(entry_id, p, at,
                              tuple(c for c in on_disk if c not in self.writing),
                              tuple(c for c in on_disk if c in self.writing))
-        return NoEntry()
+        return NoEntry() if short is None else short
 
     def restore_at(
         self, entry_id: EntryId, request_len: int, grain: int
@@ -1122,7 +1179,8 @@ class StoreIndex:
         entry = record.entry
         if self._order is not None:
             self._order.touch(entry, self.chunks)
-        return RestoreOp(
+        kind = MarkRestoreOp if isinstance(entry.kind, Mark) else RestoreOp
+        return kind(
             entry=entry.id,
             at=candidate.at,
             prompt_end=entry.prompt_end,
@@ -1216,6 +1274,25 @@ class StoreIndex:
         op, _ = self._save(slot, tokens, ring_lo, pinned_entries, forward_start, Conversation(),
                            plan, prompt)
         return op
+
+    def mark(
+        self,
+        slot: int,
+        tokens: Sequence[int],
+        ring_lo: int,
+        pinned_entries: frozenset[EntryId],
+        forward_start: int,
+    ) -> MarkSaveOp | None:
+        """VLLM_V41_STORE_MARKS: a forward of a cold read that ends at the
+        chunk edge [0, len(tokens)) was scheduled. None (and no op): an entry
+        holds these tokens already, or there is no room."""
+        plan = self._plan(slot, len(tokens), Pool.CONVERSATION)
+        prompt = self._prompt_bytes(slot, tokens, plan)
+        if self._same_tokens(prompt) is not None:
+            return None
+        op, _ = self._save(slot, tokens, ring_lo, pinned_entries, forward_start, Mark(),
+                           plan, prompt)
+        return op if isinstance(op, MarkSaveOp) else None
 
     def pin(
         self,
@@ -1341,7 +1418,8 @@ class StoreIndex:
                                    ByteCount(self.budgets.conversation_disk),
                                    STORE_CONVERSATION_DISK_KNOB)
             if short is not None:
-                self._ops.append(short)
+                if not isinstance(kind, Mark):  # no prompt ends: the workers expect no op
+                    self._ops.append(short)
                 return short, None
         assert isinstance(ram, Evict) and isinstance(disk, Evict)
         # Inherited chunks gain their reference before any entry is dropped.
@@ -1366,7 +1444,7 @@ class StoreIndex:
         self._add_entry(entry, prompt.data, prompt.digest)
         self.disk[pool] += token_bytes(prompt_end)
         self.bases[slot] = (entry.id, prompt_end)
-        op = SaveOp(
+        op = (MarkSaveOp if isinstance(kind, Mark) else SaveOp)(
             entry=entry.id,
             slot=slot,
             prompt_end=entry.prompt_end,
@@ -1433,7 +1511,7 @@ class StoreIndex:
             refs[c] += 1
         return evict_disk(
             [EntryUsage(e, r.last_use, self.entry_chunks(e), token_bytes(r.entry.prompt_end))
-             for e, r in self.entries.items() if isinstance(r.entry.kind, Conversation)],
+             for e, r in self.entries.items() if not isinstance(r.entry.kind, Pinned)],
             {c: (r.nbytes if r.pool is pool else 0) for c, r in self.chunks.items()},
             refs, self.disk[pool], self.budgets.conversation_disk, need, pinned_entries,
         )
@@ -1549,10 +1627,11 @@ class StoreIndex:
             chunks = [self.chunks[c] for c in self.entry_chunks(e)]
             kind = r.entry.kind
             # H for a request that continues this entry (P + 1 tokens or more).
-            at = self.restore_at(e, r.entry.prompt_end + 1, self.geometry.grain)
+            at = (r.entry.prompt_end if isinstance(kind, Mark)
+                  else self.restore_at(e, r.entry.prompt_end + 1, self.geometry.grain))
             out.append({
                 "entry": e,
-                "kind": "pinned" if isinstance(kind, Pinned) else "conversation",
+                "kind": kind_name(kind),
                 "key": kind.key if isinstance(kind, Pinned) else None,
                 "prompt_tokens": r.entry.prompt_end,
                 "ram_bytes": sum(c.nbytes for c in chunks if c.chunk.tier is Tier.RAM),
@@ -1566,7 +1645,7 @@ class StoreIndex:
         return out
 
     def entry_counts(self) -> dict[str, int]:
-        """The number of entries by "<kind>/<tier>", the counts of
+        """Kit 9Z: the number of entries by "<kind>/<tier>", the counts of
         listing()'s "kind" and "tier" fields (a key is present only while an
         entry has it), without walking the entries."""
         return dict(self._tier_counts)
@@ -1574,7 +1653,7 @@ class StoreIndex:
     def _tier_key(self, entry_id: EntryId) -> str:
         """listing()'s kind and tier of the entry, from ``_ram_listed``."""
         entry = self.entries[entry_id].entry
-        kind = "pinned" if isinstance(entry.kind, Pinned) else "conversation"
+        kind = kind_name(entry.kind)
         ram = self._ram_listed[entry_id]
         tier = ("ram" if ram == len(entry.chunks) + 1 else "disk" if ram == 0 else "mixed")
         return f"{kind}/{tier}"

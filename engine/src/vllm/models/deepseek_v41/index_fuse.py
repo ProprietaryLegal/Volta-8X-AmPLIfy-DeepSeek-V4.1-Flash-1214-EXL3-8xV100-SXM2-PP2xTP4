@@ -47,10 +47,14 @@ import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 
 from vllm import envs
+
+if TYPE_CHECKING:
+    from vllm.model_executor.kernels.v41_index_push import IndexPush
 
 KNOB = "VLLM_V41_INDEX_FUSE"
 LIB_KNOB = "VLLM_V41_INDEX_FUSE_LIB"
@@ -178,12 +182,31 @@ def _row_topk(
     comm = get_tp_group().device_communicator.pynccl_comm
     if comm is None or comm.disabled or comm.world_size != 4:
         raise RuntimeError("VLLM_V41_INDEX_ROWS requires the TP4 PyNCCL communicator")
-    count = scores.shape[0] // 4
+    count = out.shape[0] // 4
     owned = slice(comm.rank * count, (comm.rank + 1) * count)
     # NCCL in-place gather. Keep every FP16 reduction and tie rule unchanged.
     local = out[owned]
-    index_topk(local, scores[owned], positions[owned], valid[owned], ratio, top_k)
+    if scores.shape[0] != count:  # all rows; VLLM_V41_INDEX_PUSH hands over this card's only
+        scores = scores[owned]
+    index_topk(local, scores, positions[owned], valid[owned], ratio, top_k)
     comm.all_gather(out, local)
+
+
+def _today_scores(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    keys: torch.Tensor,
+    live: int,
+    all_reduce: Callable,
+    tile: int,
+    scorer: Callable,
+) -> torch.Tensor:
+    """A block's finished scores by the loop below, for VLLM_V41_INDEX_PUSH=check."""
+    partial = torch.empty(
+        q.shape[0], keys.shape[0], dtype=torch.float16, device=q.device
+    )
+    scorer(partial, q, weights, keys, live)
+    return torch.cat([all_reduce(t) for t in partial.split(tile)])
 
 
 def select(
@@ -203,12 +226,20 @@ def select(
     index_topk: Callable,
     side: Callable | None = None,
     join: Callable | None = None,
+    push: IndexPush | None = None,
+    picking: Callable[[Callable], Callable] | None = None,
+    spare: int = 0,
+    today_scorer: Callable | None = None,
 ) -> torch.Tensor:
     """Top-k index rows of select_compressed_positions (fused-top-k branch).
 
     keys: fp16 [K, 128] with K >= top_k (rows >= live unset); tile: today's
     all-reduce tile; scorer(out, q, w, keys, live) writes the per-rank head
-    sums; side(tensor) -> context manager and join() for the L4 overlap.
+    sums; side(tensor) -> context manager and join() for the L4 overlap;
+    push: VLLM_V41_INDEX_PUSH, or None. With VLLM_V41_INDEX_PACKED keys are the
+    store's uint8 [K, 68] and scorer reads those; today_scorer (default: scorer)
+    is what the pushes' check mode compares with. picking: makes of a picker one
+    that writes `spare` columns more behind a row's top_k (VLLM_V41_INDEX_BLOCKS).
     """
     tokens, heads = q.shape[0], q.shape[1]
     width = keys.shape[0]
@@ -218,8 +249,7 @@ def select(
         or heads != HEADS
         or weights.shape != (tokens, heads)
         or weights.dtype != torch.float16
-        or keys.dtype != torch.float16
-        or keys.shape[1] != DIM
+        or (keys.dtype, keys.shape[1]) not in ((torch.float16, DIM), (torch.uint8, 68))
         or width < top_k
         or not 0 <= live <= width
     ):
@@ -227,11 +257,15 @@ def select(
             f"{KNOB}: needs fp16 q [T, {HEADS}, {DIM}], weights [T, {HEADS}], "
             f"fp16 keys [K >= top_k, {DIM}] and 0 <= live <= K"
         )
+    if (picking is None) != (spare == 0):
+        raise ValueError(f"{KNOB}: picking and spare go together")
+    if picking is not None:
+        index_topk = picking(index_topk)
     if (side is None) != (join is None):
         raise ValueError(f"{KNOB}: side and join go together")
     q = q.contiguous()
     weights = weights.contiguous()
-    result = torch.empty(tokens, top_k, dtype=torch.int32, device=q.device)
+    result = torch.empty(tokens, top_k + spare, dtype=torch.int32, device=q.device)
     rows = block_rows(tile, width, budget)
     if not _ANNOUNCED[0]:
         _ANNOUNCED[0] = True
@@ -244,12 +278,62 @@ def select(
             tile,
             rows,
         )
-    for first in range(0, tokens, rows):
+    # One block's scores at a time. The L4 overlap reads them on its own stream: not there.
+    one = envs.VLLM_V41_INDEX_ONE_BLOCK and side is None
+    done = 0
+
+    def today(a: int, b: int) -> torch.Tensor:
+        return _today_scores(
+            q[a:b], weights[a:b], keys, live, all_reduce, tile, today_scorer or scorer
+        )
+
+    if push is not None and side is None:
+        if (
+            push.place is not None
+            and push.place.takes(tokens, width, keys, tile, ratio, top_k)
+        ):
+            done = push.place.select(
+                result, q, weights, keys, live, positions, valid_tokens, ratio, tile, today,
+                picking,
+            )
+        elif push.long is not None and push.long.takes(tokens, width, tile, ratio, top_k):
+            done = push.long.select(
+                result, q, weights, keys, live, positions, valid_tokens, ratio,
+                block=rows, index_topk=index_topk, today=today,
+            )
+    for first in range(done, tokens, rows):
         last = min(first + rows, tokens)
+        if one:
+            mine = partial = reduced = None
+        if (
+            push is not None
+            and _share_rows(last - first, width, ratio, top_k)
+            and push.takes(last - first, width, tile)
+        ):
+            mine = push.own_scores(
+                q[first:last], weights[first:last], keys, live, tile
+            )
+            if push.check:
+                push.compare(
+                    mine,
+                    lambda a=first, b=last: _today_scores(
+                        q[a:b], weights[a:b], keys, live, all_reduce, tile, today_scorer or scorer
+                    ),
+                )
+            _row_topk(
+                index_topk,
+                result[first:last],
+                mine,
+                positions[first:last],
+                valid_tokens[first:last],
+                ratio,
+                top_k,
+            )
+            continue
         partial = torch.empty(last - first, width, dtype=torch.float16, device=q.device)
         scorer(partial, q[first:last], weights[first:last], keys, live)
         with side(partial) if side is not None else contextlib.nullcontext():
-            reduced = torch.empty_like(partial)
+            reduced = partial if one else torch.empty_like(partial)
             for a in range(0, last - first, tile):
                 b = min(a + tile, last - first)
                 reduced[a:b].copy_(all_reduce(partial[a:b]))

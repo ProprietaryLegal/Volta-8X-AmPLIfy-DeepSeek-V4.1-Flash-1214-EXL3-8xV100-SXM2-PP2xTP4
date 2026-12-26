@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A GPU worker class."""
 
+import dataclasses
 import gc
 import os
 from collections.abc import Callable
@@ -55,6 +56,7 @@ from vllm.runtime_resources import runtime_resources_for
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
+from vllm.triton_utils import v41_forms
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import (
@@ -76,6 +78,8 @@ from vllm.v1.worker.gpu.v41_pp_handoff import (
     handoff_options,
     lean_handoff_enabled,
 )
+from vllm.v1.worker import v41_worker_core
+from vllm.v1.worker.gpu import v41_one_late
 from vllm.v1.worker.utils import is_residual_scattered_for_sp
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
@@ -88,6 +92,7 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
+    from vllm.v1.worker.gpu.v41_read_lane import ReadLane
     from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
 
@@ -202,7 +207,7 @@ class Worker(WorkerBase):
             os.environ.get(V41_LEAN_HANDOFF_SWITCH)
         )
         self._v41_handoff_options = handoff_options(self._v41_lean_enabled)
-        self._v41_lean_handoff: LeanHandoff | None = None
+        self._v41_lean_handoff: LeanHandoff | ReadLane | None = None
         self._v41_lean_used = False
         self._ple_offload_worker_handle: Any | None = None
         self._ple_offload_spawn_config: VllmConfig | None = None
@@ -430,6 +435,12 @@ class Worker(WorkerBase):
 
     @instrument(span_name="Init device")
     def init_device(self):
+        if envs.VLLM_V41_WORKER_CORE:
+            # Refused here, before the weights, on a machine with too few cores.
+            v41_worker_core.core_of(self.rank, self.parallel_config.world_size)
+        if envs.VLLM_V41_FORMS:
+            ranks = self.parallel_config.tensor_parallel_size
+            v41_forms.open_book(self.rank // ranks, self.rank % ranks, ranks)
         if self._v41_lean_enabled:
             config = self.parallel_config
             if (
@@ -437,7 +448,7 @@ class Worker(WorkerBase):
                 or not current_platform.is_cuda()
                 or not current_platform.is_device_capability((7, 0))
                 or config.distributed_executor_backend != "mp"
-                or config.pipeline_parallel_size not in (2, 3)
+                or config.pipeline_parallel_size not in (2, 3, 5)
                 or config.enable_dbo
                 or config.ubatch_size > 1
                 or config.data_parallel_size != 1
@@ -472,13 +483,26 @@ class Worker(WorkerBase):
 
                 # DP_LOCAL_RANK * TP_PP_WORLD_SIZE + TP_LOCAL_RANK
                 self.local_rank += dp_local_rank * tp_pp_world_size
+                cards = self.parallel_config.local_world_size
+                if self.parallel_config.data_parallel_size == 1:
+                    # A V4.1 layout may seat two workers on one card. From
+                    # here on local_rank names the card, not the process.
+                    from vllm.models.deepseek_v41.contract import worker_seats
+
+                    seats = worker_seats(
+                        self.parallel_config.pipeline_parallel_size,
+                        self.parallel_config.tensor_parallel_size,
+                    )
+                    if any(seat.shared for seat in seats):
+                        cards = len({seat.card for seat in seats})
+                        self.local_rank = seats[self.local_rank].card
                 assert self.local_rank < torch.accelerator.device_count(), (
                     f"DP adjusted local rank {self.local_rank} is out of bounds. "
                 )
                 visible_device_count = (
                     torch.accelerator.device_count() if torch.cuda.is_available() else 0
                 )
-                assert self.parallel_config.local_world_size <= visible_device_count, (
+                assert cards <= visible_device_count, (
                     f"local_world_size ({self.parallel_config.local_world_size}) must "
                     f"be less than or equal to the number of visible devices "
                     f"({visible_device_count})."
@@ -486,6 +510,14 @@ class Worker(WorkerBase):
 
             self.device = torch.device(f"cuda:{self.local_rank}")
             torch.accelerator.set_device_index(self.device)
+            if envs.VLLM_V41_THREAD_STACK is not None:
+                from vllm.models.deepseek_v41 import thread_stack
+
+                thread_stack.lower(self.device)
+            if envs.VLLM_V41_ONE_SPLIT:
+                from vllm.v1.worker.gpu.v41_one_split import one_split
+
+                one_split(self.device, self.rank, self.parallel_config)
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -500,6 +532,7 @@ class Worker(WorkerBase):
                 self.local_rank,
                 current_platform.dist_backend,
             )
+            v41_one_late.start(self.rank, self.vllm_config, self.use_v2_model_runner)
 
             if self.use_v2_model_runner:
                 logger.info_once("Using V2 Model Runner")
@@ -588,15 +621,47 @@ class Worker(WorkerBase):
         if not isinstance(model, DeepseekV41ForCausalLM):
             raise ValueError(f"{V41_LEAN_HANDOFF_SWITCH} requires DeepSeek V4.1")
         pp, tp = get_pp_group(), get_tp_group()
-        self._v41_lean_handoff = LeanHandoff(
+        slices = envs.VLLM_V41_READ_SLICES != "0"
+        handoff: LeanHandoff | ReadLane = LeanHandoff(
             pp,
             tp,
             model.model.stage,
             self.device,
             model.config.hidden_size,
             self.scheduler_config.max_num_batched_tokens,
-            options=self._v41_handoff_options,
+            options=dataclasses.replace(self._v41_handoff_options, chunks_apart=slices),
         )
+        if self._v41_handoff_options.early != "0":
+            handoff.bind_early = lambda departing: setattr(model.model, "departing", departing)
+        model.model.leaves6, model.model.arrives6 = handoff.early6_send, handoff.early6_take
+        if slices:
+            from vllm.v1.worker.gpu.v41_read_lane import ReadLane
+
+            handoff = ReadLane(
+                handoff, self.model_runner, self.scheduler_config.max_num_batched_tokens
+            )
+        if envs.VLLM_V41_RINGS_BESIDE and self._v41_handoff_options.bulk != "0" and not slices:
+            assert isinstance(handoff, LeanHandoff)
+            if handoff.bulk_send is not None:
+                # One way into host memory: a prompt's rings go behind its hand-off.
+                model.model.v41_slots.beside.follow(handoff.bulk_send.lane.stream)
+        if envs.VLLM_V41_READ_HALF:
+            from vllm.v1.worker.gpu.v41_read_half import open_read_half
+
+            if slices:
+                raise ValueError("VLLM_V41_READ_HALF does not go with VLLM_V41_READ_SLICES")
+            assert isinstance(handoff, LeanHandoff)
+            open_read_half(model.model, handoff)
+        self._v41_lean_handoff = handoff
+        if envs.VLLM_V41_SHADOW:
+            from vllm.v1.worker.gpu.v41_shadow import Shadow
+
+            assert isinstance(handoff, LeanHandoff)  # require() refuses prompt slices
+            self.model_runner.shadow = Shadow(self.model_runner, handoff)
+        if self._v41_handoff_options.run_ahead or slices:
+            self.model_runner.v41_forward_launched = (
+                self._v41_lean_handoff.forward_launched
+            )
 
     def update_config(self, overrides: dict[str, Any]) -> None:
         self.model_runner.update_config(overrides)
@@ -1084,6 +1149,9 @@ class Worker(WorkerBase):
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
 
+        if envs.VLLM_V41_FORMS:
+            v41_forms.prepare()
+
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
         from vllm.triton_utils.jit_monitor import (
@@ -1094,6 +1162,8 @@ class Worker(WorkerBase):
 
         self._trim_qsa_warmup_cache()
         self._release_compile_artifact_records()
+        if envs.VLLM_V41_WORKER_CORE:
+            v41_worker_core.settle(self.rank, self.parallel_config.world_size)
 
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
@@ -1431,6 +1501,9 @@ class Worker(WorkerBase):
         self, scheduler_output: "SchedulerOutput"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         if self._v41_lean_handoff is not None:
+            if self.model_runner.round_ahead is not None:
+                # Before the hand-off announces the step.
+                self.model_runner.round_ahead.step(scheduler_output)
             with self.annotate_profile(scheduler_output):
                 result = self._v41_lean_handoff.execute(
                     scheduler_output, self.model_runner.execute_model, self._pp_send_overlaps
@@ -1683,6 +1756,9 @@ class Worker(WorkerBase):
     def check_health(self) -> None:
         # worker will always be healthy as long as it's running.
         return
+
+    def finish(self) -> None:
+        torch.cuda.synchronize(self.device)
 
     def save_sharded_state(
         self,

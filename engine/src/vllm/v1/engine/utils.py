@@ -11,6 +11,7 @@ from enum import Enum, auto
 from multiprocessing import Process, connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue
+from queue import SimpleQueue
 from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
@@ -136,6 +137,7 @@ class CoreEngineProcManager:
         is_dp = vllm_config.parallel_config.data_parallel_size > 1
 
         from vllm.v1.engine.core import EngineCoreProc
+        from vllm.v1.executor.multiproc_executor import SECONDS_TO_END
 
         self.processes: list[BaseProcess] = []
         local_dp_ranks = []
@@ -154,7 +156,10 @@ class CoreEngineProcManager:
                 )
             )
 
-        self._finalizer = weakref.finalize(self, shutdown, self.processes)
+        # The engine ends in order: the cards finish and the saves reach the
+        # disk, then its workers leave, then it does. This only limits it.
+        self.to_end = SECONDS_TO_END
+        self._finalizer = weakref.finalize(self, shutdown, self.processes, self.to_end)
         self.manager_stopped = threading.Event()
         self.failed_proc_name: str | None = None
 
@@ -201,7 +206,7 @@ class CoreEngineProcManager:
         """Shutdown engine core processes with configurable timeout."""
         self.manager_stopped.set()
         if self._finalizer.detach() is not None:
-            shutdown(self.processes, timeout=timeout)
+            shutdown(self.processes, timeout=(timeout or 0) + self.to_end)
 
     def monitor_engine_liveness(self) -> None:
         """Monitor engine core process liveness."""
@@ -242,7 +247,11 @@ class SignalCallback:
 
     def __init__(self, callback: Callable[[], None]):
         self._callback = callback
-        self._event = threading.Event()
+        # Not an Event: its set() takes a lock that a second signal's handler, on
+        # top of the first one's in the same thread, would wait for for ever. A
+        # group stop signals the engine twice, by the group and by its web server.
+        # SimpleQueue.put() may be interrupted by another put() in the same thread.
+        self._words: SimpleQueue[None] = SimpleQueue()
         self._stopped = False
         self._thread = threading.Thread(
             target=self._run,
@@ -252,16 +261,16 @@ class SignalCallback:
         self._thread.start()
 
     def _run(self):
-        self._event.wait()
+        self._words.get()
         if not self._stopped:
             self._callback()
 
     def trigger(self):
-        self._event.set()
+        self._words.put(None)
 
     def stop(self):
         self._stopped = True
-        self._event.set()
+        self._words.put(None)
 
 
 @contextlib.contextmanager

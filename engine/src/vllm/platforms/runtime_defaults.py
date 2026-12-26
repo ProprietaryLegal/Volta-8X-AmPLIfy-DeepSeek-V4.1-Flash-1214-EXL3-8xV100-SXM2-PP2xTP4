@@ -73,6 +73,16 @@ def _participating_cuda_device_ids(cfg: VllmConfig) -> tuple[int, ...]:
         start += (
             dp_rank * parallel.tensor_parallel_size * parallel.pipeline_parallel_size
         )
+    if parallel.nnodes_within_dp == 1:
+        # The question GPUWorker.init_device asks: a V4.1 layout may seat two
+        # workers on one card, and then there are fewer cards than workers.
+        from vllm.models.deepseek_v41.contract import worker_seats
+
+        seats = worker_seats(
+            parallel.pipeline_parallel_size, parallel.tensor_parallel_size
+        )
+        if any(seat.shared for seat in seats) and parallel.data_parallel_size == 1:
+            return tuple(sorted({seat.card for seat in seats}))
     return tuple(range(start, start + parallel.local_world_size))
 
 

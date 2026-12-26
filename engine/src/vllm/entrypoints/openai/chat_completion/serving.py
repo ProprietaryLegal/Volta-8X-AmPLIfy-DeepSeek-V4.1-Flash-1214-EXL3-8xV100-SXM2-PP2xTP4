@@ -16,6 +16,7 @@ import pybase64 as base64
 from fastapi import Request
 
 from vllm.engine.protocol import EngineClient
+from vllm.entrypoints import kept_chat
 from vllm.entrypoints.chat_utils import (
     ChatTemplateContentFormatOption,
     ConversationMessage,
@@ -251,6 +252,10 @@ class OpenAIServingChat(OpenAIServing):
         self.response_role = response_role
         self.chat_template = chat_template
         self._prefix_cache_boundaries = _PrefixCacheBoundaries()
+        self._boundaries_are_read = (
+            not kept_chat.ON
+            or engine_client.vllm_config.cache_config.partial_prefix_cache
+        )
         self.chat_template_content_format: Final = chat_template_content_format
         self.trust_request_chat_template = trust_request_chat_template
         self.default_chat_template_kwargs = default_chat_template_kwargs or {}
@@ -446,7 +451,9 @@ class OpenAIServingChat(OpenAIServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
-                boundaries = self._prefix_cache_boundaries(
+                # Read by the partial prefix cache alone. VLLM_V41_KEPT_CHAT leaves
+                # the search out where that cache is off.
+                boundaries = self._boundaries_are_read and self._prefix_cache_boundaries(
                     tokenizer,
                     request,
                     list(prompt_token_ids) if prompt_token_ids else None,

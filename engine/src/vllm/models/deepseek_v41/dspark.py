@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Independent V4.1 DSpark5, sharing the target's GGUF embedding and head."""
 
+import math
 from collections.abc import Iterable
 from copy import copy
 
@@ -9,10 +10,13 @@ import regex as re
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import set_current_vllm_config
 from vllm.distributed import (
+    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -33,11 +37,22 @@ from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix
 
 from .attention_ops import attend_draft_latents, insert_context_slots
 from . import group_step, multi_rows
-from .contract import validate_runtime_geometry
+from .block_check import build as build_block_check
+from .contract import require_one_split, validate_runtime_geometry
+from .draft_chain import DraftChain
+from .draft_chain import build as build_draft_chain
+from .draft_tokens import DraftTokens
+from .draft_tokens import build as build_draft_tokens
 from .fp8_linear import V41Fp8LinearMethod
+from .guess6 import Guess6
+from .guess6 import build as build_guess6
 from .markov_fused import MarkovGreedy, markov_bias
 from .markov_shard import MarkovShardGreedy
+from .max_coupling import MaxCoupling
+from .max_coupling import build as build_max_coupling
 from .model import V41Attention, V41Block, V41MoE, V41Norm, _SharedAttention
+from .prompt_keys import TRIAL_ROWS, PromptKeys
+from .prompt_keys import build as build_prompt_keys
 from .quant_rope import apply_rope, attention_qdq, rope_table
 from .query_graph import (
     V41ContextGraphs,
@@ -46,6 +61,8 @@ from .query_graph import (
     V41GroupQueryGraphs,
     V41QueryGraph,
 )
+from .tail6 import Tail6
+from .tail6 import build as build_tail6
 
 _MARKOV_FUSED = __import__("os").environ.get("VLLM_V41_MARKOV_FUSED", "1") == "1"
 # Greedy B=1 drafts from vocabulary shards (markov_shard.py); see
@@ -91,8 +108,6 @@ def _draft_mp_scope(x):
 
 
 def _draft_mp_shard(main_proj, x):
-    from vllm.distributed import tensor_model_parallel_all_gather
-
     from .draft_gemv import sharded_projection
 
     if getattr(main_proj, "bias", None) is not None:
@@ -204,8 +219,13 @@ class V41DraftModel(nn.Module):
             prefix=prefix + ".confidence",
         )
         self.register_buffer("rope", rope_table(), persistent=False)
+        self.chain: DraftChain | None = None  # VLLM_V41_DRAFT_CHAIN, set after the load
+        self.tail: Tail6 | None = None  # VLLM_V41_TAIL6, set after the load
+        self.keys: PromptKeys | None = None  # VLLM_V41_PROMPT_KEYS, set after the load
 
     def combine_hidden_states(self, auxiliary):
+        if self.keys is not None:  # a trial run's rows; every other step stores its keys from the taps
+            return auxiliary.new_full((1, 1), math.nan, dtype=torch.float16).expand(len(auxiliary), self.hidden_size)
         # Exact power-of-two scaling protects the FP16 projection output;
         # the following RMS normalization removes this common factor.
         if auxiliary.dtype != torch.float16:  # target stores pre-scaled FP16
@@ -215,6 +235,11 @@ class V41DraftModel(nn.Module):
         return self.main_norm(self.main_proj(auxiliary))
 
     def precompute_and_store_context_kv(self, states, positions, slots=None):
+        if self.keys is not None:
+            if slots is not None:
+                raise RuntimeError("VLLM_V41_PROMPT_KEYS: a step's keys were asked of the two projections")
+            self.keys.trial(min(len(states), TRIAL_ROWS))
+            return
         for layer in self.layers:
             attention = layer.attn
             kv = attention_qdq(
@@ -229,10 +254,65 @@ class V41DraftModel(nn.Module):
                     slots[attention.window_cache.prefix],
                 )
 
+    def store_prompt_context(self, auxiliary, positions, slots, share):
+        """precompute_and_store_context_kv(combine_hidden_states(...)) for the
+        rows of ``share`` (draft_context.ContextShare): this rank computes its
+        part and the latents of the three layers are gathered in one transfer.
+        ``auxiliary``: the target's taps of the whole chunk, not concatenated.
+        VLLM_V41_PROMPT_KEYS: every rank computes all of the share's rows."""
+        if self.keys is not None:
+            rows, caches = slice(share.first, share.tokens), [layer.attn.window_cache for layer in self.layers]
+            self.keys.store(
+                [tap[rows] for tap in auxiliary], positions[rows], [slots[c.prefix][rows] for c in caches], [c.kv_cache for c in caches]
+            )
+            return
+        part = slice(share.begin, share.end)
+        states = self.combine_hidden_states(
+            torch.cat([tap[part] for tap in auxiliary], dim=-1)
+        )
+        local = torch.cat(
+            [
+                attention_qdq(
+                    apply_rope(
+                        layer.attn.kv_norm(layer.attn.wkv(states)),
+                        positions[part],
+                        self.rope,
+                    )
+                )
+                for layer in self.layers
+            ],
+            dim=-1,
+        )
+        missing = share.width - len(local)
+        if missing:  # only the last rank: pad the transfer, never the model
+            local = torch.cat((local, local[:missing]))
+        latents = tensor_model_parallel_all_gather(local, dim=0)[: share.rows]
+        for i, layer in enumerate(self.layers):
+            cache = layer.attn.window_cache
+            insert_context_slots(
+                cache.kv_cache,
+                latents[:, 512 * i : 512 * (i + 1)].contiguous(),
+                slots[cache.prefix][share.first : share.tokens],
+            )
+
+    def store_round_context(self, taps, positions, slots):
+        """precompute_and_store_context_kv(combine_hidden_states(...)) for the
+        rows of one round, by VLLM_V41_TAIL6."""
+        assert self.tail is not None
+        caches = [layer.attn.window_cache for layer in self.layers]
+        self.tail.context(
+            taps, positions, [slots[c.prefix] for c in caches], [c.kv_cache for c in caches]
+        )
+
     def forward(self, input_ids, positions, inputs_embeds=None):
+        if self.tail is not None and inputs_embeds is None:
+            assert self.chain is not None
+            return self.chain(self.tail.embed(input_ids), positions)
         embeddings = (
             self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         )
+        if self.chain is not None:
+            return self.chain(embeddings, positions)
         hidden = embeddings.float()[:, None].expand(-1, 4, -1).contiguous()
         pre = torch.zeros(hidden.shape[0], 4, device=hidden.device, dtype=torch.float32)
         pre[:, 0] = 1
@@ -312,6 +392,8 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
     has_own_embed_tokens = False
     has_own_lm_head = False
     draft_id_to_target_id = None
+    max_coupling: MaxCoupling | None = None  # VLLM_V41_MAX_COUPLING
+    guess6: Guess6 | None = None  # VLLM_V41_GUESS6
 
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
@@ -352,6 +434,7 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         self.logits_processor = LogitsProcessor(c.vocab_size)
         self._markov = None
         self._markov_shard = None
+        self._draft_tokens: DraftTokens | None = None  # VLLM_V41_DRAFT_TOKENS
         self.query_graph = (
             None
             if vllm_config.speculative_config.enforce_eager
@@ -405,6 +488,22 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
 
     def combine_hidden_states(self, auxiliary):
         return self.model.combine_hidden_states(auxiliary)
+
+    def store_prompt_context(self, auxiliary, positions, slots, share):
+        self.model.store_prompt_context(auxiliary, positions, slots, share)
+
+    @property
+    def rounds_have_a_tail(self) -> bool:
+        """VLLM_V41_TAIL6: a round's context goes by store_round_context."""
+        return self.model.tail is not None
+
+    @property
+    def prompts_have_one_matrix(self) -> bool:
+        """VLLM_V41_PROMPT_KEYS: a prompt's context goes by store_prompt_context, at any length, undivided."""
+        return self.model.keys is not None
+
+    def store_round_context(self, taps, positions, slots):
+        self.model.store_round_context(taps, positions, slots)
 
     def get_draft_kv_cache_layer_names(self):
         return [layer.attn.window_cache.prefix for layer in self.model.layers]
@@ -470,7 +569,19 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
             self.lm_head, self.model.norm(hidden_states).to(torch.float16), bias=None
         )
 
+    def _picks(self, hidden_states, anchor, *sampled):
+        """VLLM_V41_DRAFT_TOKENS: last norm, output head and the five picks."""
+        if self.guess6 is not None:
+            return self.guess6(hidden_states, anchor, *sampled[:3])
+        x = self._draft_tokens.head_input(hidden_states, self.model.norm.weight.data)
+        logits = self.lm_head.quant_method.apply(self.lm_head, x, bias=None)
+        if sampled and self.max_coupling is not None:
+            return self.max_coupling.draw(logits, anchor, *sampled[:3])
+        return self._draft_tokens(logits, anchor, *sampled)
+
     def _greedy_draft(self, hidden_states, anchor):
+        if self._draft_tokens is not None:
+            return self._picks(hidden_states, anchor)
         if self._markov_shard is not None:
             return self._markov_shard(self.local_logits(hidden_states), anchor)
         logits = self.compute_logits(hidden_states)
@@ -496,6 +607,10 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
 
         from .markov_coupled import coupled_shard_tokens
 
+        if self._draft_tokens is not None:
+            return self._picks(
+                hidden_states, anchor, temperature, keys, positions, DRAFT_TEMP_SCALE
+            )
         return coupled_shard_tokens(
             self._markov_shard,
             self.local_logits(hidden_states),
@@ -657,6 +772,21 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
             torch.empty(0, dtype=torch.float32, device=weight.device), False
         )
 
+    def prepare_draft_chain(self) -> None:
+        """VLLM_V41_DRAFT_CHAIN=1: pack the draft layers and open the mailboxes.
+        VLLM_V41_TAIL6=1: merge the context's matrices, share the embedding."""
+        if envs.VLLM_V41_DRAFT_ONE_FORM and not envs.VLLM_V41_DRAFT_CHAIN:
+            raise ValueError("VLLM_V41_DRAFT_ONE_FORM needs VLLM_V41_DRAFT_CHAIN")
+        if envs.VLLM_V41_DRAFT_CHAIN:
+            self.model.chain = build_draft_chain(self.model)
+        if envs.VLLM_V41_TAIL6:
+            if self.model.chain is None:
+                raise ValueError("VLLM_V41_TAIL6 needs VLLM_V41_DRAFT_CHAIN")
+            self.model.tail = build_tail6(self.model)
+            self.model.chain.ask_once = True
+        if envs.VLLM_V41_PROMPT_KEYS:
+            self.model.keys = build_prompt_keys(self.model)
+
     def prepare_markov_shard(self):
         """VLLM_V41_MARKOV_SHARD=1 (default 0): greedy drafts from vocab shards.
 
@@ -699,6 +829,50 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
             cases,
         )
         return True
+
+    def prepare_draft_tokens(self) -> None:
+        """VLLM_V41_DRAFT_TOKENS=1: after prepare_markov_shard, whose layout checks
+        it relies on. The greedy and the coupled B=1 graphs then hold this path."""
+        if not envs.VLLM_V41_DRAFT_TOKENS:
+            return
+        if self._markov_shard is None:
+            raise ValueError("VLLM_V41_DRAFT_TOKENS needs VLLM_V41_MARKOV_SHARD=1")
+        shard = self._markov_shard
+        self._draft_tokens = build_draft_tokens(self._markov, (shard.start, shard.n))
+        if envs.VLLM_V41_LIVE_ROWS:
+            self._draft_tokens.mark_dead_rows(self.model.confidence.weight.data, envs.VLLM_V41_LIVE_ROWS)
+
+    def prepare_max_coupling(self, slots: int) -> None:
+        """VLLM_V41_MAX_COUPLING=1: after prepare_draft_tokens, before the coupled graph is captured."""
+        if not envs.VLLM_V41_MAX_COUPLING:
+            if envs.VLLM_V41_BLOCK_CHECK:
+                raise ValueError("VLLM_V41_BLOCK_CHECK needs VLLM_V41_MAX_COUPLING=1")
+            return
+        from vllm.v1.spec_decode import coupled_draw
+
+        if self._draft_tokens is None or not _COUPLED_SHARD or not coupled_draw.ENABLED or not envs.VLLM_V41_ACCEPT_SHARD:
+            raise ValueError(
+                "VLLM_V41_MAX_COUPLING needs VLLM_V41_DRAFT_TOKENS, ACCEPT_SHARD, COUPLED_DRAFTS and COUPLED_SHARD=1"
+            )
+        if _COUPLED_SHARD_CHECK:
+            raise ValueError("VLLM_V41_COUPLED_SHARD_CHECK compares with picks VLLM_V41_MAX_COUPLING does not make")
+        require_one_split("VLLM_V41_MAX_COUPLING", get_pp_group().world_size, get_tensor_model_parallel_world_size())
+        if envs.VLLM_V41_BLOCK_CHECK:
+            self.max_coupling = build_block_check(self._draft_tokens, slots, envs.VLLM_V41_BLOCK_CHECK, coupled_draw.DRAFT_TEMP_SCALE)
+        else:
+            self.max_coupling = build_max_coupling(self._draft_tokens, slots, coupled_draw.DRAFT_TEMP_SCALE)
+
+    def prepare_guess6(self) -> None:
+        """VLLM_V41_GUESS6=<file>: after prepare_max_coupling, before the draft graphs are captured."""
+        if not envs.VLLM_V41_GUESS6:
+            return
+        if self._draft_tokens is None or self.max_coupling is None:
+            raise ValueError("VLLM_V41_GUESS6 needs VLLM_V41_DRAFT_TOKENS and VLLM_V41_MAX_COUPLING=1")
+        self.guess6 = build_guess6(envs.VLLM_V41_GUESS6, self._draft_tokens, self.max_coupling, self.lm_head, self.model.norm.weight.data)
+
+    def weigh_draft_rows(self, on: bool) -> None:
+        """VLLM_V41_LIVE_ROWS: whether this round's picks may mark a draft dead."""
+        self._draft_tokens.weigh(on)
 
     def _markov_shard_layout(self, tp, rank):
         """Problems that keep the shard path from equalling the full path."""

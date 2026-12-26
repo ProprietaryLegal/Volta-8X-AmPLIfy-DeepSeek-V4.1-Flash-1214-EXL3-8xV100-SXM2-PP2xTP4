@@ -49,6 +49,7 @@ from array import array
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 
+from vllm import envs
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -79,6 +80,14 @@ def common_prefix_len(a: str, b: str) -> int:
     elif a[:n] == b[:n]:
         return n
     lo, hi = 0, n
+    if _FRONT_LEAN:
+        # VLLM_V41_FRONT_LEAN: two chats with one opening part soon after it. Look in growing steps from the start and
+        # bisect the step that differs, not the whole text.
+        step = 1024
+        while lo + step < n and a[lo:lo + step] == b[lo:lo + step]:
+            lo += step
+            step *= 2
+        hi = min(lo + step, n)
     while hi - lo > 1:
         mid = (lo + hi) // 2
         if a[lo:mid] == b[lo:mid]:
@@ -146,6 +155,7 @@ def _prefix_ram() -> bool:
 
 
 _PREFIX_RAM = _prefix_ram()
+_FRONT_LEAN = envs.VLLM_V41_FRONT_LEAN
 
 
 def store_ids(ids: list[int]) -> array | tuple[int, ...]:

@@ -102,6 +102,9 @@ class SingleTypeKVCacheManager(ABC):
         # tokens: lets the base class tell which released blocks can never
         # serve a future hit from the one run a repeat of the prompt needs.
         self.reuse_window: int | None = None
+        # VLLM_V41_RESTING_CHAT: so many of a reply's expired blocks stay held, and
+        # the ones before them are handed out first. None: all keep cache priority.
+        self.keep_behind: int | None = None
         # Cache-hit alignment, set by the coordinator (its ``lcm_block_size``).
         self.alignment_tokens: int | None = None
         self.mamba_replay_lookbehind = False
@@ -612,6 +615,16 @@ class SingleTypeKVCacheManager(ABC):
             num_prompt_tokens is not None
             and processed_computed_tokens > num_prompt_tokens
         )
+        if past_prompt and self.keep_behind is not None:
+            # Up to the block that the reply shares with its prompt's end: as below.
+            reply = num_prompt_tokens // self.block_size + 1
+            self._remove_blocks_in_range(
+                request_id, 0, min(num_skipped_blocks, reply), hold=hold
+            )
+            self._remove_blocks_in_range(
+                request_id, reply, num_skipped_blocks - self.keep_behind, reuse_first=True
+            )
+            return
         self._remove_blocks_in_range(
             request_id, 0, num_skipped_blocks, hold=hold, reuse_first=not past_prompt
         )

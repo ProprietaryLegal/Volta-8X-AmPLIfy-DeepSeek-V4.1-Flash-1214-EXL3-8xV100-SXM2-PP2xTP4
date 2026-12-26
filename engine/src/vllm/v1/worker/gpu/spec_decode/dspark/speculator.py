@@ -164,19 +164,23 @@ class DSparkSpeculator(DFlashSpeculator):
         positions: torch.Tensor,
         slots: torch.Tensor | list[torch.Tensor | None] | None,
     ) -> None:
-        # The DeepSeek-V4 drafter takes its context slots per cache layer name.
-        slots_by_layer: dict[str, torch.Tensor] | None = None
-        if slots is not None:
-            layer_names = self.model.get_draft_kv_cache_layer_names()
-            per_layer = slots if isinstance(slots, list) else [slots] * len(layer_names)
-            slots_by_layer = {
-                name: layer_slots
-                for name, layer_slots in zip(layer_names, per_layer)
-                if layer_slots is not None
-            }
         self.model.precompute_and_store_context_kv(
-            hidden_states, positions, slots_by_layer
+            hidden_states, positions, self._slots_by_layer(slots)
         )
+
+    def _slots_by_layer(
+        self, slots: torch.Tensor | list[torch.Tensor | None] | None
+    ) -> dict[str, torch.Tensor] | None:
+        """The DeepSeek-V4 drafter takes its context slots per cache layer name."""
+        if slots is None:
+            return None
+        layer_names = self.model.get_draft_kv_cache_layer_names()
+        per_layer = slots if isinstance(slots, list) else [slots] * len(layer_names)
+        return {
+            name: layer_slots
+            for name, layer_slots in zip(layer_names, per_layer)
+            if layer_slots is not None
+        }
 
     def _sample_step(
         self,

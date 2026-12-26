@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 // Exact six-row projections for SM70. Arithmetic follows the Apache-2.0
-// kit 23 dense.cu / routing.cu. No inter-CTA state or split-K atomics.
+// the earlier build's dense.cu / routing.cu. No inter-CTA state or split-K atomics.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>

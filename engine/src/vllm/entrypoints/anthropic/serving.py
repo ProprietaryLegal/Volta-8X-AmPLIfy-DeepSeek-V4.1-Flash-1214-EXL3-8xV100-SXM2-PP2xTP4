@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import Request
 
 from vllm.engine.protocol import EngineClient
+from vllm.entrypoints import kept_chat
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicContentBlock,
     AnthropicContextManagement,
@@ -240,7 +241,39 @@ class AnthropicServingMessages(OpenAIServingChat):
         cls, messages: list, openai_messages: list[dict[str, Any]]
     ) -> None:
         """Convert Anthropic messages to OpenAI format"""
+        if kept_chat.ON:
+            cls._convert_new_messages(messages, openai_messages)
+            return
+        cls._convert_each_message(messages, openai_messages)
+
+    @classmethod
+    def _convert_new_messages(
+        cls, messages: list, openai_messages: list[dict[str, Any]]
+    ) -> None:
+        """VLLM_V41_KEPT_CHAT: _convert_each_message, whose words for the messages
+        of an earlier request are taken over. A kept message stands behind the same
+        messages as before, so a system message among them has the same place."""
         seen_turn = False
+        for msg in messages:
+            made = kept_chat.KEPT.made(msg)
+            if made is None:
+                made = []
+                cls._convert_each_message([msg], made, seen_turn)
+                # a call without an id is given the time as one: that is never kept
+                if isinstance(msg.content, str) or all(
+                    block.type != "tool_use" or block.id for block in msg.content
+                ):
+                    kept_chat.KEPT.keep(msg, made, *made)
+            seen_turn = seen_turn or msg.role != "system"
+            openai_messages.extend(made)
+
+    @classmethod
+    def _convert_each_message(
+        cls,
+        messages: list,
+        openai_messages: list[dict[str, Any]],
+        seen_turn: bool = False,
+    ) -> None:
         for msg in messages:
             if msg.role == "system":
                 # Leading system messages are already in the front block.
@@ -445,6 +478,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             top_k=anthropic_request.top_k,
             kv_transfer_params=anthropic_request.kv_transfer_params,
             chat_template_kwargs=anthropic_request.chat_template_kwargs,
+            think_twice=anthropic_request.think_twice,
         )
 
     @classmethod

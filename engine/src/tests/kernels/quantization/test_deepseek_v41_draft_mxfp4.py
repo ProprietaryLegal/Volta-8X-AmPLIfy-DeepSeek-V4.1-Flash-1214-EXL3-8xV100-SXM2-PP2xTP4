@@ -15,7 +15,7 @@ from vllm.model_executor.layers.quantization.mxfp4_sm70_moe import Mxfp4SM70MoEM
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_device_capability(70), reason="V100 required"
+    not (torch.cuda.is_available() and current_platform.is_device_capability(70)), reason="V100 required"
 )
 
 

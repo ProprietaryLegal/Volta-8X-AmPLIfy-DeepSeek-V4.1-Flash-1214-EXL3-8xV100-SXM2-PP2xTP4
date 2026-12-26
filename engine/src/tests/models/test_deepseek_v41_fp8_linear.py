@@ -9,7 +9,7 @@ from vllm.models.deepseek_v41.fp8_linear import V41Fp8LinearMethod, fp8_block32_
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_device_capability(70), reason="SM70 Tensor Cores required"
+    not (torch.cuda.is_available() and current_platform.is_device_capability(70)), reason="SM70 Tensor Cores required"
 )
 
 

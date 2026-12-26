@@ -181,7 +181,9 @@ class SkipCounter:
         return lines
 
 
-def session_record_ok(num_computed: int, num_prompt: int, rows: int) -> bool:
+def session_record_ok(
+    num_computed: int, num_prompt: int, rows: int, last_rows: bool = False
+) -> bool:
     """Whether a freed request's window rings may serve a same-session hit.
 
     With the knob on, the rings of layers 21+ hold exact rows only when the
@@ -189,7 +191,10 @@ def session_record_ok(num_computed: int, num_prompt: int, rows: int) -> bool:
     (num_prompt - rows); a request that finished its prompt always did,
     since rows >= MIN_ROWS. Conservative: a request that never skipped but
     stopped early in a short prompt is also refused (a cache miss only).
+    With VLLM_V41_LAST_ROWS the rings are good only behind the prompt's end.
     """
+    if last_rows:
+        return num_computed >= num_prompt
     if rows <= 0:
         return True
     return num_computed >= num_prompt or num_computed >= num_prompt - rows + MIN_ROWS

@@ -123,6 +123,14 @@ def register_counters(weight):
     _STATE["ranges"].insert(i, (start, end, counters))
 
 
+def drop_counters(weight):
+    """A weight that is about to be freed: its addresses may be given to another."""
+    start = weight.data_ptr()
+    i = bisect.bisect_left(_STATE["starts"], start)
+    if i < len(_STATE["starts"]) and _STATE["starts"][i] == start:
+        del _STATE["starts"][i], _STATE["ranges"][i]
+
+
 def counters_for(weight):
     start = weight.data_ptr()
     end = start + weight.numel() * weight.element_size()

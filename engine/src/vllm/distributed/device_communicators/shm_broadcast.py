@@ -584,6 +584,10 @@ class MessageQueue:
                     # Release the processor to other threads
                     sched_yield()
 
+                    if self.shutting_down:
+                        # no reader will come any more
+                        raise RuntimeError("cancelled")
+
                     # if we time out, raise an exception
                     elapsed = time.monotonic() - start_time
                     if timeout is not None and elapsed > timeout:

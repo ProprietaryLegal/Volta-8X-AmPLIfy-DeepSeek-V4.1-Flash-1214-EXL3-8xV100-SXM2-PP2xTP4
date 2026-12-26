@@ -316,7 +316,16 @@ _INDEX_SELECT = envs.VLLM_V41_INDEX_SELECT
 _INDEX_SELECT_WIDE = envs.VLLM_V41_INDEX_SELECT_WIDE
 
 
-def index_topk_parallel(out, scores, positions, valid, ratio, k=512, seg=None):
+def index_topk_few(out, scores, positions, valid, ratio, k=512):
+    """index_topk for a prompt step (VLLM_V41_INDEX_TWO). Under 64 rows one
+    program a row leaves most of the card idle: 29 rows of 126,852 keys took
+    0.7 ms. Row counts vary there, so their counters are not kept."""
+    if scores.shape[0] >= 64:
+        return index_topk(out, scores, positions, valid, ratio, k)
+    return index_topk_parallel(out, scores, positions, valid, ratio, k, keep=False)
+
+
+def index_topk_parallel(out, scores, positions, valid, ratio, k=512, seg=None, keep=True):
     """Same output as index_topk; segments of SEG scores run in parallel (few rows).
 
     seg overrides the module width (tests compare widths in one process)."""
@@ -346,13 +355,16 @@ def index_topk_parallel(out, scores, positions, valid, ratio, k=512, seg=None):
         else None
     )
     key = (scores.device, rows, nseg, stream)
-    if key not in _SEG_WORK:
-        _SEG_WORK[key] = (
+    work = _SEG_WORK.get(key)
+    if work is None:
+        work = (
             torch.zeros(2, rows, 256, dtype=torch.int32, device=scores.device),
             torch.zeros(rows, 4, dtype=torch.int32, device=scores.device),
             torch.zeros(rows, nseg, 2, dtype=torch.int32, device=scores.device),
         )
-    hist, meta, counts = _SEG_WORK[key]
+        if keep:
+            _SEG_WORK[key] = work
+    hist, meta, counts = work
     hist.zero_()
     grid = (rows, nseg)
     common = dict(RATIO=ratio, K=k)

@@ -199,7 +199,7 @@ def _rope_ok(x, positions, table):
     )
 
 
-def attn_prep(q, kv, kv_weight, eps, positions, table):
+def attn_prep(q, kv, kv_weight, eps, positions, table, angles=None):
     """(query, window) as apply_rope(q) and attention_qdq(apply_rope(kv_norm(kv)))
     compute them, in one launch; None if this call is not decode-shaped."""
     tokens = q.shape[0]
@@ -225,7 +225,7 @@ def attn_prep(q, kv, kv_weight, eps, positions, table):
     if _PREP_REGISTER and q.shape[1] == 16:
         from .astra_rope import prepare_q_window
 
-        return prepare_q_window(q, kv, kv_weight, eps, positions, table)
+        return prepare_q_window(q, kv, kv_weight, eps, positions, table, angles)
     return _prep_launch(q, kv, kv_weight, eps, positions, table)
 
 
@@ -257,7 +257,9 @@ def _prep_launch(q, kv, kv_weight, eps, positions, table):
     return q_out, window
 
 
-def attn_post(output, positions, table, groups, ring=None, values=None, valid=None):
+def attn_post(
+    output, positions, table, groups, ring=None, values=None, valid=None, angles=None
+):
     """attention_qdq(apply_rope(output, inverse=True).reshape(T, groups, 4096)),
     after insert_window_ring(ring, values, positions, valid) when ring is given,
     in one launch; None if this call is not decode-shaped."""
@@ -293,7 +295,9 @@ def attn_post(output, positions, table, groups, ring=None, values=None, valid=No
     if _POST_REGISTER and tokens <= 6 and groups == 2:
         from .astra_rope import inverse_qdq
 
-        return inverse_qdq(output, positions, table, groups, ring, values, valid)
+        return inverse_qdq(
+            output, positions, table, groups, ring, values, valid, angles=angles
+        )
     return _post_launch(output, positions, table, groups, ring, values, valid)
 
 

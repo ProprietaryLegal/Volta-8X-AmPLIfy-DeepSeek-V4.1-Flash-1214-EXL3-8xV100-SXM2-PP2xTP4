@@ -7,15 +7,19 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, overload
 
+import numpy as np
+
 import vllm.envs as envs
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
+from vllm.models.deepseek_v41 import last_rows as v41_last_rows
 from vllm.models.deepseek_v41 import prefill_skip as v41_prefill_skip
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import BlockHashListWithBlockSize, KVCacheBlock
 from vllm.v1.core.partial_prefix_cache import PartialEntry, PartialPrefixCache
+from vllm.v1.core.sched.v41_resting import RestingChats
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
@@ -46,6 +50,20 @@ _V41_RING_REACH = int(envs.VLLM_V41_RING_REACH)
 # VLLM_V41_PREFILL_SKIP_ROWS: a request freed inside or just after its skipped
 # prefill chunks leaves window rings that no hit may read (prefill_skip.py).
 _V41_PREFILL_SKIP_ROWS = v41_prefill_skip.skip_rows()
+# VLLM_V41_LAST_ROWS: the same of a request that did not reach its prompt's end.
+_V41_LAST_ROWS = v41_last_rows.rule() is not None
+
+
+def _block_array(group: Sequence[KVCacheBlock]) -> np.ndarray:
+    ids = np.empty(len(group), dtype=np.int32)
+    gone = 0  # entries in front that are the null block
+    if group and group[0].is_null:
+        gone = group.count(group[0])
+        if group[0] in group[gone:]:
+            gone = 0  # some stand between live ones: ask every entry
+        ids[:gone] = group[0].block_id
+    ids[gone:] = [block.block_id for block in group[gone:]]
+    return ids
 
 
 @dataclass
@@ -108,6 +126,13 @@ class KVCacheBlocks:
         if allow_none and all(len(group) == 0 for group in self.blocks):
             return None
         return tuple([blk.block_id for blk in group] for group in self.blocks)
+
+    def get_block_arrays(self) -> tuple[np.ndarray, ...]:
+        """get_block_ids(), each group as one int32 array (VLLM_V41_BLOCKS_I32).
+
+        A chat of 250,000 tokens has 16,000 entries and its window keeps the last few dozen blocks: the entries in front are all
+        the one null block. They are counted, and only the entries behind them are asked for their numbers."""
+        return tuple(_block_array(group) for group in self.blocks)
 
     def get_unhashed_block_ids(self) -> list[int]:
         """Get block_ids of unhashed blocks from KVCacheBlocks instance."""
@@ -201,6 +226,21 @@ class KVCacheManager:
             for group in kv_cache_config.kv_cache_groups
         )
 
+        self.resting: RestingChats | None = None
+        if envs.VLLM_V41_RESTING_CHAT:
+            if not _V41_SESSION_PREFIX or not enable_caching:
+                raise ValueError(
+                    "VLLM_V41_RESTING_CHAT=1 needs VLLM_V41_SESSION_PREFIX=1 and prefix caching: "
+                    "elsewhere a turn may start anywhere in an earlier reply"
+                )
+            self.resting = RestingChats(
+                self.coordinator.single_type_managers, self.block_pool, _V41_RING_REACH
+            )
+            logger.info(
+                "VLLM_V41_RESTING_CHAT=1 active: a reply holds %s blocks behind its window",
+                [m.keep_behind for m in self.resting.windows],
+            )
+
         # Pre-constructed KVCacheBlocks with no blocks, callers should use this
         # via create_kv_cache_blocks instead of creating new ones to avoid GC
         # overhead.
@@ -272,9 +312,10 @@ class KVCacheManager:
         # The blocks of the pool hit are not the blocks of a shorter hit (a
         # sliding-window group returns only the blocks of its last window), so
         # look the shorter hit up. One more grain, because an EAGLE group
-        # matches one block past the hit and drops it.
+        # matches one block past the hit and drops it; a prompt that ends less
+        # than a grain past the hit has no such block to look up.
         blocks, served = self.coordinator.find_longest_cache_hit(
-            request.block_hashes, hit + grain
+            request.block_hashes, min(hit + grain, request.num_tokens - 1)
         )
         if served != hit:
             return None, 0, slots.snapshot_unserved(request)
@@ -537,6 +578,8 @@ class KVCacheManager:
         request.partial_prefix_entry = None
         slots = self.v41_multi_seq_slots
         store_on = slots is not None and slots.store is not None
+        if slots is not None:
+            slots.forget_lookup(request.request_id)  # one not admitted
         if store_on:
             request.v41_store_hit = None
             request.v41_store_restore = None
@@ -847,6 +890,36 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(new_blocks)
 
+    def has_room(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        num_lookahead_tokens: int,
+        begins: int | None = None,
+        found: KVCacheBlocks | None = None,
+    ) -> bool:
+        """Whether ``allocate_slots`` would give this request its slots now, with no
+        block taken back from anybody. Gives none; like ``allocate_slots`` it first
+        frees what the request's window has left behind (VLLM_V41_READ_HALF). For a
+        request that waits: where it ``begins``, and the blocks ``found`` for it."""
+        computed = request.num_computed_tokens if begins is None else begins
+        blocks = self.empty_kv_cache_blocks if found is None else found
+        end = computed + num_new_tokens
+        self.coordinator.remove_skipped_blocks(
+            request.request_id,
+            max(0, computed - request.num_in_flight_tokens),
+            num_prompt_tokens=request.num_prompt_tokens,
+        )
+        needed = self.coordinator.get_num_blocks_to_allocate(
+            request_id=request.request_id,
+            num_tokens=min(end + num_lookahead_tokens, self.max_model_len),
+            new_computed_blocks=blocks.blocks,
+            num_encoder_tokens=0,
+            total_computed_tokens=computed,
+            num_tokens_main_model=end,
+        )
+        return needed <= self.block_pool.get_num_free_blocks()
+
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.
         We free the blocks in reverse order so that the tail blocks are evicted
@@ -855,6 +928,9 @@ class KVCacheManager:
         Args:
             request: The request to free the blocks.
         """
+        slots = self.v41_multi_seq_slots
+        if self.resting is not None and slots is not None:
+            self.resting.ending(slots, request)
         if self.v41_multi_seq_slots is not None:
             self.v41_multi_seq_slots.release(
                 request,
@@ -862,6 +938,7 @@ class KVCacheManager:
                     request.num_computed_tokens,
                     request.num_prompt_tokens,
                     _V41_PREFILL_SKIP_ROWS,
+                    _V41_LAST_ROWS,
                 ),
             )
         elif _V41_SESSION_PREFIX:
@@ -869,6 +946,7 @@ class KVCacheManager:
                 request.num_computed_tokens,
                 request.num_prompt_tokens,
                 _V41_PREFILL_SKIP_ROWS,
+                _V41_LAST_ROWS,
             ):
                 self._v41_last = None
             else:
@@ -877,6 +955,8 @@ class KVCacheManager:
                     request.num_computed_tokens,
                 )
         self.coordinator.free(request.request_id)
+        if self.resting is not None and slots is not None:
+            self.resting.keep_young(slots)
 
     def remove_skipped_blocks(
         self,

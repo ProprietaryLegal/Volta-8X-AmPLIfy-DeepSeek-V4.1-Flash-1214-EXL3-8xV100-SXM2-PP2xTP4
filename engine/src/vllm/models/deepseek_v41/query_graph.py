@@ -109,6 +109,13 @@ class V41QueryGraph:
         self.replays += 1
         return self.output
 
+    def again(self) -> torch.Tensor:
+        """The captured round once more. The caller has written its inputs in place (VLLM_V41_BOOKS6)."""
+        assert self.graph is not None and self.output is not None
+        self.graph.replay()
+        self.replays += 1
+        return self.output
+
 
 class V41GroupQueryGraphs:
     """VLLM_V41_GROUP_GRAPHS: one M = 5n query graph per

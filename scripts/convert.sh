@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# convert.sh: turn the downloaded weights into the files the server reads, 317 GB in MODEL_DIR. No card is used, no bit of the experts is changed.
-# A finished part is not made again. Afterwards CHECKPOINT_DIR can be deleted.
+# convert.sh: make every model file but the routed experts, 126 GB in MODEL_DIR, from the downloaded original weights. No card is used. A finished part is
+# not made again. scripts/model.sh checks these files against the published ones and downloads the experts. Afterwards CHECKPOINT_DIR can be deleted.
 source "$(dirname "$0")/common.sh"
-need_commands git gcc-14 g++-14 nproc flock
+need_commands python3.12 git gcc-14 g++-14 nproc flock
 [ -x "$PY" ] || die "the Python environment is not there yet; run scripts/build.sh first"
-if ! [ -f "$MODEL_DIR/complete" ]; then
+if ! model_done; then
   while read -r _ _ _ name _; do [ -e "$CHECKPOINT_DIR/$name.ok" ] || die "$name is missing or was not checked in $CHECKPOINT_DIR; run scripts/weights.sh first"; done < <(grep -v '^#' "$ROOT/config/weights.txt"; awk '!/^#/ {print "-", "-", "-", $1}' "$ROOT/config/weight-ranges.txt" | uniq)
   mkdir -p "$MODEL_DIR/base" "$BUILD_DIR/logs"
   exec 9> "$MODEL_DIR/.lock"; flock -n 9 || die "another conversion is at work in $MODEL_DIR"
   have=$(holds "$MODEL_DIR")
-  need_space "$MODEL_DIR" $((have < 320 ? 320 - have : 0)) "the converted model"
+  need_space "$MODEL_DIR" $((have < 127 ? 127 - have : 0)) "the converted files"
   cores=$(nproc)  # before the next line: with OMP_NUM_THREADS=1 nproc answers 1
   export OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
   convert() { local program=$1; shift; "$PY" "$ROOT/convert/$program" "$@"; }
@@ -34,18 +34,10 @@ if ! [ -f "$MODEL_DIR/complete" ]; then
     convert dense.py "$CHECKPOINT_DIR" "$MODEL_DIR/dense.gguf" --template "$BUILD_DIR"/template/*.gguf --ggml "$ggml/bin/libggml-base.so" --threads "$cores"
   fi
 
-  if ! [ -f "$MODEL_DIR/experts/index.json" ]; then
-    # A process needs up to 3 GB of memory and one core, and reads and writes 10 GB for a layer.
-    workers=$(awk -v cores="$cores" '/MemAvailable/ {m = int($2 / 4194304); w = m < cores ? m : cores; print (w < 1 ? 1 : w > 8 ? 8 : w)}' /proc/meminfo)
-    say "the routed experts, 40 layers, $workers at a time"
-    convert experts.py "$CHECKPOINT_DIR" "$MODEL_DIR/experts" --pack "$ROOT/engine/src/vllm/model_executor/layers/fused_moe/experts/exl3_8r/pack.py" --workers "$workers"
-  fi
-
   if ! [ -f "$MODEL_DIR/engram.json" ]; then
     say "the Engram tables, about 10 minutes"
     convert engram.py "$CHECKPOINT_DIR" "$MODEL_DIR/engram.json"
   fi
 
-  touch "$MODEL_DIR/complete"
 fi
-say "the model is ready: $MODEL_DIR. Next: scripts/start.sh"
+say "converted. Next: scripts/model.sh, for the experts"

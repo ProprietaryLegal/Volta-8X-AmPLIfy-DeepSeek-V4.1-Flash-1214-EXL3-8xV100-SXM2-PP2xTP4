@@ -2,11 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterable
 
+import numpy as np
 import torch
 
+from vllm import envs
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
+
+logger = init_logger(__name__)
 
 
 class BlockTables:
@@ -119,7 +124,14 @@ class BlockTables:
             start = self.num_blocks.np[i, req_index] if not overwrite else 0
             block_ids = new_block_ids[i]
             bpk = self.blocks_per_kv_block[i]
-            if bpk > 1:
+            if envs.VLLM_V41_BLOCKS_I32:
+                if overwrite:  # a new chat, not a round
+                    logger.info_once("VLLM_V41_BLOCKS_I32=1 ran: a new chat's blocks as an array", scope="process", key="VLLM_V41_BLOCKS_I32")
+                # Every write of a step as an array: a tensor takes arrays or lists between two apply_write calls.
+                block_ids = np.asarray(block_ids, dtype=np.int32)
+                if bpk > 1:
+                    block_ids = (block_ids[:, None] * bpk + np.arange(bpk, dtype=np.int32)).reshape(-1)
+            elif bpk > 1:
                 block_ids = [b * bpk + k for b in block_ids for k in range(bpk)]
             self.block_tables[i].stage_write(req_index, start, block_ids)
             self.num_blocks.np[i, req_index] = start + len(block_ids)
@@ -291,8 +303,13 @@ def _compute_slot_mappings_kernel(
             mapping_enabled, positions // (block_size * group_cp_size), 0
         )
         block_offsets = positions % (block_size * group_cp_size)
+        # VLLM_V41_INPUTS_AHEAD launches this before anybody knows whether the chat goes on. Near the longest chat
+        # its rows lie behind the slot's blocks, for the last slot behind the table: nothing is read there. No step
+        # takes such a round (v41_round_ahead.launch, Scheduler._v41_look, the scheduler's cut at max_model_len).
         block_numbers = tl.load(
-            block_table_ptr + req_state_idx * block_table_stride + block_indices
+            block_table_ptr + req_state_idx * block_table_stride + block_indices,
+            mask=block_indices < block_table_stride,
+            other=0,
         )
 
         if CP_SIZE == 1:

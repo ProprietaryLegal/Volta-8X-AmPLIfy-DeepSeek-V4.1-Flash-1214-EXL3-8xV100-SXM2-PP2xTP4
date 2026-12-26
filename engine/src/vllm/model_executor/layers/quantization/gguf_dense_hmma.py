@@ -41,9 +41,18 @@ def workspace(device, shared=False):
             weight_bytes = max(weight_bytes, MIN_WORKSPACE_BYTES["weight"])
             stats_bytes = max(stats_bytes, MIN_WORKSPACE_BYTES["stats"])
         partial_elements = 128 * 1024 if shared else 1024 * 1024
+        # Under VLLM_V41_CALL_ROOMS the bank has neither: _restore_rooms makes them for
+        # the one multiply, and a road that still asks the bank for them ends in a KeyError.
+        restored = (
+            {}
+            if prompt_cache.CALL_ROOMS
+            else dict(
+                weight=torch.empty(weight_bytes, device=device, dtype=torch.uint8),
+                stats=torch.empty(stats_bytes, device=device, dtype=torch.uint8),
+            )
+        )
         _workspaces[key] = dict(
-            weight=torch.empty(weight_bytes, device=device, dtype=torch.uint8),
-            stats=torch.empty(stats_bytes, device=device, dtype=torch.uint8),
+            **restored,
             partial=torch.empty(partial_elements, device=device, dtype=torch.float32),
             # tiles(N/32) x ceil(M/8) for M <= 40 and every admitted N (1024 overflowed
             # for short 33-40 token prefills of wide projections)
@@ -185,47 +194,64 @@ def apply_segments(
     return output
 
 
+def _restore_rooms(rows, n, fmt):
+    """Where one matrix's packed form is put together: its codes, its scales, and all
+    the bytes behind the codes, which shared_prefill unpacks into."""
+    k = rows.shape[1]
+    group = 16 if fmt == 2 else 32
+    code_bytes = k * n // (4 if fmt == 4 else 8) * 4
+    dtype = torch.int16 if fmt == 3 else torch.int64 if fmt in (1, 2) else torch.int32
+    stats_bytes = (
+        k // group * n * {torch.int16: 2, torch.int32: 4, torch.int64: 8}[dtype]
+    )
+    if prompt_cache.CALL_ROOMS:
+        more = 2 * k * n if _takes_shared_prefill(rows, n, fmt) else 0
+        room = prompt_cache.call_room(rows.device, (code_bytes + more,), torch.uint8)
+        scales = prompt_cache.call_room(rows.device, (stats_bytes,), torch.uint8)
+    else:
+        scratch = workspace(rows.device, k == 160 or n <= 320)
+        room, scales = scratch["weight"], scratch["stats"]
+    weight = room[:code_bytes].view(torch.int32).view(k, -1)
+    stats = scales[:stats_bytes].view(dtype).view(k // group, n)
+    return weight, stats, room
+
+
+def _takes_shared_prefill(rows, n, fmt):
+    return (
+        shared_prefill.ENABLED
+        and (rows.shape[1], n, fmt) == (5120, 576, 1)
+        and rows.shape[0] in (4092, 4096)
+    )
+
+
 def restore_and_apply(
     rows, codes, scale, high, fmt, n, output, k_ld=None, q_ld=None, *, blas_bands=()
 ):
     from .gguf_turbomind import _supports_band
 
     k = rows.shape[1]
-    scratch = workspace(rows.device, k == 160 or n <= 320)
     bits = (4, 5, 6, 4, 8)[fmt]
     group = 16 if fmt == 2 else 32
-    count = k * n // (4 if fmt == 4 else 8)
-    weight = scratch["weight"][: count * 4].view(torch.int32).view(k, -1)
-    dtype = torch.int16 if fmt == 3 else torch.int64 if fmt in (1, 2) else torch.int32
-    stats_count = k // group * n
-    stats = (
-        scratch["stats"][
-            : stats_count * {torch.int16: 2, torch.int32: 4, torch.int64: 8}[dtype]
-        ]
-        .view(dtype)
-        .view(k // group, n)
-    )
+    weight = stats = room = None
+    if not prompt_cache.CALL_ROOMS:
+        weight, stats, room = _restore_rooms(rows, n, fmt)
     cached = None
-    if prompt_cache.ENABLED and rows.shape[0] > 64:
-        half = prompt_cache.pair(
-            rows, codes, high, scale, fmt, k, n, weight, stats
-        )
-        if half is not None:
-            torch.mm(rows, half, out=output)
+    if (prompt_cache.ENABLED or prompt_cache.UNPACK) and rows.shape[0] > 64:
+        if prompt_cache.pair(
+            rows, output, codes, high, scale, fmt, k, n, weight, stats
+        ):
             return
         cached = prompt_cache.packed(codes, high, scale, fmt, k, n, weight, stats)
     if cached is None:
+        if prompt_cache.CALL_ROOMS:
+            weight, stats, room = _restore_rooms(rows, n, fmt)
         torch.ops._C.gguf_dense_restore_canonical_sm70_out(
             weight, stats, codes, high, scale, fmt, k, n
         )
     else:
         weight, stats = cached
-    if (
-        shared_prefill.ENABLED
-        and (k, n, fmt) == (5120, 576, 1)
-        and rows.shape[0] in (4092, 4096)
-    ):
-        shared_prefill.project(rows, weight, stats, scratch["weight"], output)
+    if _takes_shared_prefill(rows, n, fmt):
+        shared_prefill.project(rows, weight, stats, room, output)
         return
     # The descriptor is carried from the original converter, before its bank
     # is replaced. Defaults are supplied only by the multi-segment wrapper.

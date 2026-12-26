@@ -65,4 +65,4 @@ fi
 say "does what was built load?"
 bash "$ROOT/scripts/engine_env.sh" "$PY" -I "$ROOT/scripts/check_engine.py" "$ROOT/kernels/libraries.toml" "$SITE" "$BUILD_DIR/bench" \
   || die "the built engine does not load, see above"
-say "built. Next: scripts/weights.sh"
+say "built. Next: scripts/model.sh"

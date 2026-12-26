@@ -10,4 +10,4 @@ recursive-include csrc *
 recursive-include flash_qla *.py *.cu LICENSE
 recursive-include flash-attention-v100/kernel/h3 *.cu *.h *.md
 # Without git's file list setuptools takes only these; a copy or an archive has none.
-recursive-include vllm *.jinja *.json *.cpp *.js *.css *.sh LICENSE* README*
+recursive-include vllm *.jinja *.json *.jsonl *.cpp *.js *.css *.sh LICENSE* README*

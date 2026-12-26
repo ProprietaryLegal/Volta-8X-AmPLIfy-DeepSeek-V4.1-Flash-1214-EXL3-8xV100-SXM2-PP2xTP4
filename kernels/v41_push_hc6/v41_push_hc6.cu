@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SM70 only. The six-row push protocol follows custom_all_reduce.cuh.
-// FP32 order follows Astra kit 23 transition.cu. We retain its finish kernel.
+// FP32 order follows v41astra/transition.cu. We retain its finish kernel.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>

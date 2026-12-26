@@ -1,0 +1,112 @@
+{
+ "experts": {
+  "all": 15360,
+  "official": 7449,
+  "exl3": 7911,
+  "ours": 7204,
+  "avifenesh": 707,
+  "bits": 2.41,
+  "widths": {
+   "2/2": 4214,
+   "2/3": 1156,
+   "3/3": 1794,
+   "3/4": 697,
+   "4/4": 50
+  }
+ },
+ "quality": {
+  "date": "2026-12-26",
+  "positions": 142214,
+  "texts": 79,
+  "kinds": [
+   {
+    "kind": "legal",
+    "positions": 14328,
+    "same_pct": 95.88,
+    "clear_pct": 0.747,
+    "kl": 0.0264
+   },
+   {
+    "kind": "statute",
+    "positions": 42939,
+    "same_pct": 94.34,
+    "clear_pct": 1.453,
+    "kl": 0.0677
+   },
+   {
+    "kind": "reasoning",
+    "positions": 4472,
+    "same_pct": 96.65,
+    "clear_pct": 0.022,
+    "kl": 0.0079
+   },
+   {
+    "kind": "prose",
+    "positions": 3298,
+    "same_pct": 94.15,
+    "clear_pct": 1.183,
+    "kl": 0.0533
+   },
+   {
+    "kind": "source",
+    "positions": 28105,
+    "same_pct": 92.2,
+    "clear_pct": 3.337,
+    "kl": 0.1361
+   },
+   {
+    "kind": "long",
+    "positions": 49072,
+    "same_pct": 98.23,
+    "clear_pct": 0.367,
+    "kl": 0.0196
+   }
+  ],
+  "worked": [
+   {
+    "kind": "think",
+    "positions": 26344,
+    "same_pct": 96.01,
+    "clear_pct": 0.171,
+    "kl": 0.0145
+   },
+   {
+    "kind": "worked",
+    "positions": 24577,
+    "same_pct": 96.68,
+    "clear_pct": 0.456,
+    "kl": 0.0189
+   }
+  ],
+  "mean": {
+   "same_pct": 95.24,
+   "clear_pct": 1.185,
+   "kl": 0.0518
+  },
+  "itself": {
+   "same_pct": 98.5,
+   "kl": 0.012542,
+   "positions": 5546,
+   "texts": 5
+  },
+  "held_back": {
+   "kind": "long",
+   "that": {
+    "before": 0.0175,
+    "now": 0.0196,
+    "gap": 0.0022,
+    "low": 0.0006,
+    "high": 0.0041
+   },
+   "mean": {
+    "before": 0.055,
+    "now": 0.0518,
+    "gap": -0.0032,
+    "low": -0.0074,
+    "high": 0.0003
+   },
+   "more": "On twelve long public texts, about a million tokens, the last speed-ups made the model's prediction of the next token slightly worse: by 0.0006 nat a token (95 % interval 0.0003 to 0.0009), a fifth of the limit we had set before we compared them.",
+   "date": "2026-12-26"
+  }
+ }
+}

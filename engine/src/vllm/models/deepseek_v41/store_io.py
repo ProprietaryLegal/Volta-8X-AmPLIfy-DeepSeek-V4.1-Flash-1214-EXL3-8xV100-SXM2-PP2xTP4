@@ -84,6 +84,7 @@ from vllm.v1.core.sched.v41_store_files import (
     worker_pieces,
     write_piece_files,
 )
+from vllm.v1.worker import v41_worker_core
 
 logger = init_logger(__name__)
 _EMPTY_ROWS = store_flag("VLLM_V41_STORE_EMPTY_ROWS")
@@ -164,8 +165,12 @@ class WorkerStore:
         self.failures: FailureRecords | None = None
         # The last save's drafter pages, until the drafter has written (copy_draft_pages).
         self.draft_copies: list[DraftCopy] = []
-        self._save_thread = ThreadPoolExecutor(1, thread_name_prefix="v41-store-save")
-        self._writer_thread = ThreadPoolExecutor(1, thread_name_prefix="v41-store-write")
+        self._save_thread = ThreadPoolExecutor(
+            1, thread_name_prefix="v41-store-save", initializer=v41_worker_core.anywhere
+        )
+        self._writer_thread = ThreadPoolExecutor(
+            1, thread_name_prefix="v41-store-write", initializer=v41_worker_core.anywhere
+        )
         # Timing line: steps started per slot (note_step, main thread), and the
         # host-row copy time of each save thread job.
         self.slot_steps: dict[int, int] = {}
@@ -430,8 +435,12 @@ class WorkerStore:
         self._no_draft_pending("a drop")
         self._reap()
         for chunk in op.chunks:
-            write = self.writes.pop(chunk, None)
+            write = self.writes.get(chunk)
             pending = write is not None and not write.done()
+            if pending and not op.delete_files:
+                self.ram.pop(chunk, None)
+                continue  # the writer thread owns it until it lands; it keeps its place in ``writes`` (_reap)
+            self.writes.pop(chunk, None)
             if op.delete_files:
                 self.ram.pop(chunk, None)
                 if pending:
@@ -441,9 +450,7 @@ class WorkerStore:
                     write.result()  # done: its error (if any) is raised here
                 self._delete_files(chunk)
                 continue
-            if pending:
-                self.writes[chunk] = write  # the writer thread owns it until it lands
-            elif write is not None:
+            if write is not None:
                 write.result()  # done: its error (if any) is raised here
             self.ram.pop(chunk, None)
 
@@ -466,14 +473,18 @@ class WorkerStore:
     def _reap(self) -> None:
         """Main thread: writes and retire jobs that finished leave the books; an
         error in one is raised here (a write logs its OSError and writes the
-        failure record; an error writing the record is raised here)."""
-        for chunk, write in list(self.writes.items()):
-            if write.done():
-                del self.writes[chunk]
-                write.result()
-        for chunk, job in list(self.retiring.items()):
-            if job.done():
-                del self.retiring[chunk]
+        failure record; an error writing the record is raised here).
+
+        Both books are in the order in which their jobs were handed to the one
+        writer thread, which ends them in that order: behind the first that has
+        not finished none has. So a step's cost does not grow with the jobs that
+        wait (3,200 of them made every round about 6 ms longer)."""
+        for jobs in (self.writes, self.retiring):
+            while jobs:
+                chunk, job = next(iter(jobs.items()))
+                if not job.done():
+                    break
+                del jobs[chunk]
                 job.result()
 
     def shutdown(self) -> None:

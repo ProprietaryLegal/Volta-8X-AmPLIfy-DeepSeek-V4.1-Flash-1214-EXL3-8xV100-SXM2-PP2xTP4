@@ -11,10 +11,17 @@ from openai.types.chat.chat_completion_audio import (
     ChatCompletionAudio as OpenAIChatCompletionAudio,
 )
 from openai.types.chat.chat_completion_message import Annotation as OpenAIAnnotation
-from pydantic import Field, PrivateAttr, model_serializer, model_validator
+from pydantic import (
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from vllm.config import ModelConfig
 from vllm.config.utils import replace
+from vllm.entrypoints import kept_chat
 from vllm.entrypoints.chat_utils import (
     ChatCompletionMessageParam,
     ChatTemplateContentFormatOption,
@@ -186,6 +193,14 @@ class ChatCompletionNamedFunction(OpenAIBaseModel):
 class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
     function: ChatCompletionNamedFunction
     type: Literal["function"] = "function"
+
+
+def _list_tool_calls(message: Any) -> None:
+    """ChatCompletionRequest._materialize_tool_calls_after for one message."""
+    if isinstance(message, dict):
+        tool_calls = message.get("tool_calls")
+        if tool_calls is not None and not isinstance(tool_calls, list):
+            message["tool_calls"] = list(tool_calls)
 
 
 class ChatCompletionRequest(OpenAIBaseModel):
@@ -415,6 +430,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    think_twice: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the model thinks twice in this request (VLLM_V41_TWICE). "
+            "Not given: the server's default, which think-twice on|off sets."
+        ),
+    )
+
     repetition_detection: RepetitionDetectionParams | None = Field(
         default=None,
         description="Parameters for detecting repetitive N-gram patterns "
@@ -453,6 +476,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
             if reasoning_content is not None and msg.get("reasoning") is None:
                 msg["reasoning"] = reasoning_content
         return data
+
+    if kept_chat.ON:
+
+        @field_validator("messages", mode="wrap")
+        @classmethod
+        def _keep_checked_messages(cls, value, handler):
+            return kept_chat.KEPT.check(value, handler, _list_tool_calls)
 
     @model_validator(mode="after")
     def _materialize_tool_calls_after(self) -> "ChatCompletionRequest":
@@ -619,6 +649,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
         if self.kv_transfer_params:
             # Pass in kv_transfer_params via extra_args
             extra_args["kv_transfer_params"] = self.kv_transfer_params
+        if self.think_twice is not None:
+            extra_args["think_twice"] = self.think_twice
         return SamplingParams.from_optional(
             n=self.n,
             presence_penalty=self.presence_penalty,

@@ -31,6 +31,12 @@ _wo_a_4k_value = os.environ.get(WO_A_BATCHED_4K_KNOB, "0")
 if _wo_a_4k_value not in ("0", "1"):
     raise ValueError(f"{WO_A_BATCHED_4K_KNOB} must be 0 or 1, got {_wo_a_4k_value!r}")
 WO_A_BATCHED_4K_ENABLED = _wo_a_4k_value == "1"
+_WO_A_OWN = envs.VLLM_V41_WO_A_OWN
+# wo_a of a prompt step at every row count above 64 as full chunks multiply it.
+WO_A_BLAS = envs.VLLM_V41_WO_A_BLAS
+WO_A_PLACE = envs.VLLM_V41_WO_A_PLACE
+if WO_A_PLACE and not WO_A_BLAS:
+    raise ValueError("VLLM_V41_WO_A_PLACE=1 requires VLLM_V41_WO_A_BLAS=1")
 _TYPES = {8, 13}  # Q8_0, Q5_K
 # Chunks of 8 rows per launch inside a multi-request step
 # (multi_rows.MAX_ROWS = 24 rows); split-K partials/counters are per chunk.
@@ -54,7 +60,8 @@ def _segment_shapes(model, extra=()):
 
 def _blocks(model):
     """This pipeline stage's decoder layers (the others are PPMissingLayer)."""
-    return [model.layers[i] for i in range(model.start_layer, model.end_layer)]
+    first = getattr(model, "replica_start", model.start_layer)
+    return [model.layers[i] for i in range(first, model.end_layer)]
 
 
 def _roles(model, extra=()):
@@ -258,6 +265,17 @@ class SmallM:
             (role == "q_b" and envs.VLLM_V41_QB6_XOR)
             or (role == "wo_b" and envs.VLLM_V41_WOB6_XOR)
         )
+        self.slim6 = envs.VLLM_V41_SLIM6 and (self.woa6 or self.dense6)
+        self.slim_shared6 = envs.VLLM_V41_SLIM_EXPERTS6 and self.shared6
+        if self.slim6 or self.slim_shared6:
+            from vllm.model_executor.kernels import v41slim_bind
+
+            v41slim_bind._library()  # a missing or changed library stops the boot
+        if envs.VLLM_V41_LEAN6 and role != "qkv" and (self.slim6 or self.slim_shared6):
+            from vllm.model_executor.kernels import v41lean6_bind
+
+            v41lean6_bind.library()
+            v41lean6_bind.check(role, self.scale)
         if self.woa6 or self.dense6 or self.shared6:
             from vllm.model_executor.layers.fused_moe.experts.nvfp4_8r_native import (
                 _load_tiles,
@@ -308,12 +326,29 @@ class SmallM:
         if x.shape[0] > MAX_M:
             return self._rows_xb(x, views)
         if self.shared6 and x.shape[0] == 6 and out is None:
+            if self.slim_shared6:
+                from vllm.model_executor.kernels import v41slim_bind
+
+                v41slim_bind.shared6(
+                    x.contiguous(), self.codes, self.high, self.scale, views
+                )
+                return views
             torch.ops.v41tiles.shared6(
                 x.contiguous(), self.codes, self.high, self.scale, views,
                 self.workspace, self.counters,
             )
             return views
         if self.dense6 and x.shape[0] == 6 and out is None:
+            if self.slim6:
+                from vllm.model_executor.kernels import v41slim_bind
+
+                if self.role == "qkv":
+                    v41slim_bind.qkv6(x.contiguous(), self.codes, self.scale, views)
+                else:
+                    v41slim_bind.dense6(
+                        x.contiguous(), self.codes, self.high, self.scale, views
+                    )
+                return views
             if self.role == "qkv" and envs.VLLM_V41_RETRY_QKV6:
                 from vllm.model_executor.kernels.v41retry_bind import qkv6
 
@@ -567,6 +602,34 @@ def fused(first, x):
     return runner(x)
 
 
+WO_A_BLAS_MOST = 4096
+
+
+def takes_wo_a_blas(output: torch.Tensor) -> bool:
+    """VLLM_V41_WO_A_BLAS: both FP16 ways give the packed bytes at every count
+    from 65 to 4,096."""
+    return (
+        WO_A_BLAS
+        and output.ndim == 3
+        and 64 < output.shape[0] <= WO_A_BLAS_MOST
+        and output.shape[1:] == (2, 4096)
+        and output.dtype == torch.float16
+    )
+
+
+def wo_a_way(output: torch.Tensor) -> int:
+    """k3s4.project's mode: 1 is a call for each group, 2 both groups in one.
+    With cuBLAS's own program apart is exact from 513 rows on and faster for
+    long chunks, together is exact at every count."""
+    return 1 if takes_wo_a_blas(output) and output.shape[0] >= 1024 else 2
+
+
+def takes_wo_a_place(output: torch.Tensor) -> bool:
+    """VLLM_V41_WO_A_PLACE: where today's way is a call for each group, with its copies.
+    For fewer rows one call for both groups is the faster (about 900 rows)."""
+    return WO_A_PLACE and takes_wo_a_blas(output) and wo_a_way(output) == 1
+
+
 def validate_wo_a_4k_geometry(output: torch.Tensor) -> None:
     if (
         output.ndim != 3
@@ -579,6 +642,33 @@ def validate_wo_a_4k_geometry(output: torch.Tensor) -> None:
             f"{WO_A_BATCHED_4K_KNOB}=1 requires contiguous FP16 "
             "[4092 or 4096, 2, 4096] TP4-rank geometry"
         )
+
+
+def own_columns(projection, output: torch.Tensor) -> torch.Tensor:
+    """wo_a of a prompt step, [rows, groups, k] -> [rows, groups * 1024]: each O
+    group's rows times that group's own 1,024 columns. The resident planes lie
+    in tiles of 32 columns, so a group's part of them is one slice. Same packed
+    multiply as for the whole matrix, of which half the columns were thrown away."""
+    from vllm.model_executor.layers.quantization.gguf_dense_hmma import restore_and_apply
+
+    rows, groups, k = output.shape
+    width = projection.logical_output_size // groups
+    if (
+        width != 1024
+        or projection.output_padding
+        or tuple(projection.kernel.config.partition_weight_shape) != (k, groups * width)
+    ):
+        raise ValueError("VLLM_V41_WO_A_OWN needs wo_a's groups of 1,024 columns")
+    result = output.new_empty((rows, groups * width))
+    for g in range(groups):
+        codes, high, scale = _planes(projection, g * width // 32, (g + 1) * width // 32)
+        restore_and_apply(
+            output[:, g], codes, scale, high, projection.segment_format, width,
+            result[:, g * width : (g + 1) * width],
+            projection.gguf_tm_k_ld,  # of a tile of 32 columns: the same for any width
+            width,
+        )
+    return result
 
 
 def grouped_wo_a(wo_a, output: torch.Tensor, *, target_prefill: bool = False):
@@ -595,6 +685,14 @@ def grouped_wo_a(wo_a, output: torch.Tensor, *, target_prefill: bool = False):
         from .prefill_dense_blas import batched_wo_a
 
         return batched_wo_a(projections[0], output)
+    if WO_A_BLAS and target_prefill and 64 < rows <= WO_A_BLAS_MOST:
+        (projection,) = wo_a.gguf_tm_projections
+        from .prefill_dense_blas import batched_wo_a
+
+        return batched_wo_a(projection, output)
+    if _WO_A_OWN and target_prefill and rows > 64:
+        (projection,) = wo_a.gguf_tm_projections
+        return own_columns(projection, output)
     runners = getattr(wo_a, "v41_group_runners", None)
     if runners is None or not 1 <= output.shape[0] <= multi_rows.row_cap(MAX_M):
         return None
@@ -604,7 +702,10 @@ def grouped_wo_a(wo_a, output: torch.Tensor, *, target_prefill: bool = False):
         width = merged.widths[0]
         result = output.new_empty((output.shape[0], width * len(merged.widths)))
         if merged.woa6 and rows == 6:
-            torch.ops.v41tiles.woa6(
+            woa6 = torch.ops.v41tiles.woa6
+            if merged.slim6:
+                from vllm.model_executor.kernels.v41slim_bind import woa6
+            woa6(
                 output.reshape(6, 8192).contiguous(),
                 merged.codes, merged.high, merged.scale, result,
             )

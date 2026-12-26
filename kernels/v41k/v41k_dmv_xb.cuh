@@ -20,7 +20,7 @@
 //
 // Bit identity with dmv_x requires the same (warps, split) per projection
 // (dense_tm default_config) and position independence of the m8n8k4 result
-// for a token row (checked on hardware by kcamp_conc/dense_check.py, not
+// for a token row (checked on hardware by a test of its own, not
 // assumed). Include after gguf_dmv13_x.cuh in the same translation unit.
 
 namespace {

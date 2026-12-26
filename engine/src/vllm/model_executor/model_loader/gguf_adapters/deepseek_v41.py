@@ -14,6 +14,9 @@ import gguf
 import numpy as np
 import torch
 
+from vllm import envs
+from vllm.model_executor.kernels import v41downq_bind
+
 from .qwen35 import _dequantize_embedding, _validate_embedding_range
 from .qwen35_moe import Qwen35MoeAdapter
 
@@ -319,6 +322,10 @@ class DeepseekV41Adapter:
                 else:
                     yield name, _dequantize_embedding(tensor, dtype, raw)
             elif self.is_linear(name):
+                if envs.VLLM_V41_DOWN_Q5 and self.needs_dense_fallback(name, tensor):
+                    if tensor.tensor_type != gguf.GGMLQuantizationType.Q5_K:
+                        raise ValueError(f"VLLM_V41_DOWN_Q5 needs Q5_K, {raw} is {tensor.tensor_type.name}")
+                    v41downq_bind.sources[int(raw.split(".")[1])] = np.asarray(tensor.data)
                 weight = (
                     self._restore_shared_down(tensor, dtype)
                     if self.needs_dense_fallback(name, tensor)

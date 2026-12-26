@@ -176,6 +176,14 @@ class CompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    think_twice: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the model thinks twice in this request (VLLM_V41_TWICE). "
+            "Not given: the server's default, which think-twice on|off sets."
+        ),
+    )
+
     repetition_detection: RepetitionDetectionParams | None = Field(
         default=None,
         description="Parameters for detecting repetitive N-gram patterns "
@@ -312,6 +320,8 @@ class CompletionRequest(OpenAIBaseModel):
         if self.kv_transfer_params:
             # Pass in kv_transfer_params via extra_args
             extra_args["kv_transfer_params"] = self.kv_transfer_params
+        if self.think_twice is not None:
+            extra_args["think_twice"] = self.think_twice
         return SamplingParams.from_optional(
             n=self.n,
             presence_penalty=self.presence_penalty,

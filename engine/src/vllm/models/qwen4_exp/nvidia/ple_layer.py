@@ -1728,7 +1728,7 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         cache, so reading them again is a cheap minor fault, but a mapped page
         is one the kernel keeps: with them mapped the offload worker held
         1.9 GiB of the checkpoint after twelve disk-tier requests while the
-        kernel swapped other processes out (2026-09-23). The shards are
+        kernel swapped other processes out. The shards are
         private file mappings nobody writes, so the file still holds every
         byte.
 

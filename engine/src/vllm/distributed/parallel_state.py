@@ -1985,6 +1985,20 @@ def init_distributed_environment(
             _INNER_DP_WORLD = _WORLD
 
 
+def _stages_share_cards(parallel_config: "ParallelConfig") -> bool:
+    """A V4.1 layout may seat two stages on one card. NCCL refuses a communicator
+    that names a card twice, so the group from the first stage to the last has
+    none; the stages hand over in pairs, which never share a card."""
+    if parallel_config.data_parallel_size != 1:
+        return False
+    from vllm.models.deepseek_v41.contract import worker_seats
+
+    seats = worker_seats(
+        parallel_config.pipeline_parallel_size, parallel_config.tensor_parallel_size
+    )
+    return any(seat.shared for seat in seats)
+
+
 def _ep_device_communicator_required(parallel_config: "ParallelConfig") -> bool:
     """TP-only MoE uses TP collectives and only EP membership metadata."""
     return bool(
@@ -2151,7 +2165,13 @@ def initialize_model_parallel(
         )
         group_ranks = [x.tolist() for x in group_ranks]
     _PP = init_model_parallel_group(
-        group_ranks, get_world_group().local_rank, backend, group_name="pp"
+        group_ranks,
+        get_world_group().local_rank,
+        backend,
+        group_name="pp",
+        use_device_communicator=not _stages_share_cards(config.parallel_config)
+        and envs.VLLM_V41_BOARD != "1"  # made, but never used by a step
+        and not envs.VLLM_V41_PP_NO_NCCL,
     )
 
     global _DP

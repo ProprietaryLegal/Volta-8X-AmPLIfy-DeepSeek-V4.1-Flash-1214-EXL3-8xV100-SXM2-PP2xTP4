@@ -394,8 +394,11 @@ def hc_transition(
     norm_eps=1e-20,
     hc_eps=1e-6,
     iters=20,
+    out=None,
+    later=None,
 ):
-    """In-place expand; returns (inputs_fp16, (pre, post, comb) or None)."""
+    """In-place expand; returns (inputs_fp16, (pre, post, comb) or None).
+    ``out`` and ``later``: register_transition, the prompt's kernel, alone."""
     tokens = residual.shape[0]
     if (
         residual.shape != (tokens, 4, H)
@@ -408,8 +411,10 @@ def hc_transition(
     if _MHC_PREFILL and tokens >= MIN_ROWS:
         return register_transition(
             residual, y, post, comb, collapse_pre, norm_weight, fn, scale, base,
-            norm_eps=norm_eps, hc_eps=hc_eps, iters=iters,
+            norm_eps=norm_eps, hc_eps=hc_eps, iters=iters, out=out, later=later,
         )
+    if out is not None or later is not None:
+        raise ValueError("V4.1 fused HC transition: only the prompt kernel takes a place or a delay")
     mix = fn is not None
     device = residual.device
     if _FUSE_TRANSITION and _V3 and 0 < tokens <= _FT_TOKENS:

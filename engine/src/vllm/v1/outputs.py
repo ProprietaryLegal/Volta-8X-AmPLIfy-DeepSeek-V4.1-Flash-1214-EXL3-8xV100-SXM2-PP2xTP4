@@ -11,6 +11,7 @@ import torch
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.v41_shadow import Answer
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVConnectorKVEvents
@@ -303,6 +304,9 @@ class ModelRunnerOutput:
     # DSpark cut (VLLM_DSPARK_CUT_MODE shadow/on): the cut's report
     # (vllm/v1/core/sched/dspark_cut_stats.py CutReport); None with the cut off.
     dspark_cut: Any = None
+    # VLLM_V41_SHADOW: how a round ended behind which a copy could be looked for;
+    # None for every other step.
+    v41_shadow: Answer | None = None
 
     @staticmethod
     def with_kv_conn_output_only(
@@ -329,6 +333,11 @@ class AsyncModelRunnerOutput(ABC):
         This method should only be called once per AsyncModelRunnerOutput.
         """
         pass
+
+
+class LateOutput(AsyncModelRunnerOutput):
+    """An answer the worker does not wait for, though scheduling is not
+    asynchronous (VLLM_V41_READ_SLICES): a thread of its own sends it."""
 
 
 @dataclass

@@ -23,7 +23,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.logger import init_logger
-from vllm.models.deepseek_v41 import prompt_cache
+from vllm.models.deepseek_v41 import prompt_cache, rows_one, run_ahead
 from vllm.models.deepseek_v41.kv_pack import C_ROW, I_ROW, pack_c_group
 from vllm.triton_utils import tl, triton
 from vllm.utils.shared_host import SharedHostArena
@@ -35,6 +35,7 @@ logger = init_logger(__name__)
 
 HOT_POSITIONS = int(envs.VLLM_V41_KV_HOT_POSITIONS)
 DECODE_ROWS = 8  # at most this many tokens use the selected-row buffer
+_HOST_ROWS = envs.VLLM_V41_HOST_ROWS  # prompt rows reach the host as whole rows
 # Live-prefix index reduce (VLLM_V41_INDEX_REDUCE): the v41k kernel's
 # CTA count and its per-CTA flag words (CTA b, rank r at word b * 4 + r) in
 # front of each rank's partial scores. Mirrors kRedCtas / kRedFlags in v41k.cu.
@@ -139,6 +140,9 @@ class V41IndexBank:
     SCORE_PUSH6 uses those same eight rows for the six-row exchange.
     Reserve a separate result for that case only. Its reader is the
     existing top-k on the same stream. No result or epoch is persisted.
+
+    INDEX_OWN6 takes the six rows' search as a whole, with a mailbox of its
+    own behind the others: no card gets every sum, only the best places.
     """
 
     def __init__(self, rows, device, group):
@@ -157,6 +161,15 @@ class V41IndexBank:
             if not 2048 <= self.width <= 524296:
                 raise ValueError(f"VLLM_V41_SCORE_PUSH6: bank width {self.width}")
             size += 6 * self.width * 2
+        served_end = size
+        if envs.VLLM_V41_INDEX_OWN6:
+            from vllm.distributed import get_pp_group
+            from vllm.model_executor.kernels import v41index_bind
+            from vllm.models.deepseek_v41.contract import require_one_split
+
+            require_one_split("VLLM_V41_INDEX_OWN6", get_pp_group().world_size, group.world_size)
+            own6_at = (size + 15) // 16 * 16
+            size = own6_at + v41index_bind.box_bytes(self.width)
         self.pointers = tuple(
             int(p) for p in CustomAllreduce.create_shared_buffer(size, group.cpu_group)
         )
@@ -164,13 +177,19 @@ class V41IndexBank:
             _DeviceView(self.pointers[self.rank], (size,), "|u1"), device=device
         )
         own.zero_()
-        self.own = own
+        self.own = own[:served_end]  # score_push6 takes no longer one
         self.partial = (
             own[REDUCE_FLAGS:partial_end].view(torch.float16).view(DECODE_ROWS, self.width)
         )
         if envs.VLLM_V41_SCORE_PUSH6:
-            self.result6 = own[partial_end:].view(torch.float16).view(6, self.width)
+            self.result6 = own[partial_end:][: 12 * self.width].view(torch.float16).view(6, self.width)
             logger.info("V4.1 six-row index exchange active, %d columns", self.width)
+        # The four cards' mailboxes of the search in which each card has a quarter of the places.
+        self.own6: tuple[int, ...] | None = None
+        if envs.VLLM_V41_INDEX_OWN6:
+            self.own6 = tuple(p + own6_at for p in self.pointers)
+            with torch.cuda.device(device):
+                v41index_bind.open_box(self.own6[self.rank], self.width)
         self.epochs = torch.zeros(REDUCE_CTAS, dtype=torch.int32, device=device)
         torch.accelerator.synchronize(device)
         group.barrier()  # every rank's flags are zero before any reduce
@@ -204,6 +223,29 @@ def _insert_c(
         pack_c_group(x, hot + (c % HOT_ROWS) * 288, group)
         if WRITE_HOST:
             pack_c_group(x, host + c * 288, group)
+
+
+@triton.jit(do_not_specialize=["HOT_ROWS"])
+def _host_c(positions, valid_tokens, hot, host, HOT_ROWS, RATIO: tl.constexpr):
+    """VLLM_V41_HOST_ROWS: the rows _insert_c has just packed, hot ring to host.
+
+    _insert_c packs a row a second time into host memory, 16 values a thread
+    block: 64 writes of 8 bytes or less a row over PCIe, 3.7 ms a 4,092-row
+    chunk on rank 0 alone while the other three ranks wait. Here one block
+    copies its finished row, 128 contiguous bytes a warp. Same bytes.
+    """
+    token = tl.program_id(0)
+    position = tl.load(positions + token).to(tl.int64)
+    valid = (
+        tl.load(valid_tokens + token) & ((position + 1) % RATIO == 0) & (position >= 0)
+    )
+    if valid:
+        c = position // RATIO
+        w = tl.arange(0, 128)
+        words = w < 72
+        src = (hot + (c % HOT_ROWS) * 288).to(tl.pointer_type(tl.int32))
+        dst = (host + c * 288).to(tl.pointer_type(tl.int32))
+        tl.store(dst + w, tl.load(src + w, words, 0), words)
 
 
 @triton.jit(do_not_specialize=["T", "HOT_ROWS"])
@@ -342,6 +384,10 @@ class V41PackedKV:
             if self.sources and _index_bank_ready(group)
             else None
         )
+        if self.sources:
+            from vllm.model_executor.kernels import v41_index_push
+
+            v41_index_push.start(group, device)
         logger.info(
             "V4.1 packed KV: max_len %d, host %.0f MiB, "
             "GPU index %.0f MiB, hot %.0f MiB, "
@@ -462,17 +508,39 @@ class V41PackedKV:
     # -- writers --------------------------------------------------------
     def insert_compressed(self, source, values, positions, valid_tokens):
         """values: pre-QDQ FP16 [T, 512] (RoPE applied)."""
-        if values.shape[0]:
-            _insert_c[(values.shape[0], 32)](
-                values.contiguous(),
-                positions,
-                valid_tokens,
-                self.hot[source],
-                self.host[source],
-                self.hot_rows[source],
-                RATIO=self.sources[source],
-                WRITE_HOST=self.rank == 0,
+        tokens = values.shape[0]
+        if tokens:
+            # A chunk longer than the hot ring would overwrite its own rows
+            # before they are copied: such a store keeps the direct write.
+            copied = (
+                _HOST_ROWS
+                and tokens > DECODE_ROWS
+                and tokens <= self.hot_rows[source] * self.sources[source]
             )
+            if copied and rows_one.takes(tokens):
+                rows_one.keep(
+                    values.contiguous(), positions, valid_tokens, self.hot[source], self.sources[source]
+                )
+            else:
+                _insert_c[(tokens, 32)](
+                    values.contiguous(),
+                    positions,
+                    valid_tokens,
+                    self.hot[source],
+                    self.host[source],
+                    self.hot_rows[source],
+                    RATIO=self.sources[source],
+                    WRITE_HOST=self.rank == 0 and not copied,
+                )
+            if copied and self.rank == 0:
+                _host_c[(tokens,)](
+                    positions,
+                    valid_tokens,
+                    self.hot[source],
+                    self.host[source],
+                    self.hot_rows[source],
+                    RATIO=self.sources[source],
+                )
 
     # -- readers --------------------------------------------------------
     def refill_hot(self, cached):
@@ -525,7 +593,7 @@ class V41PackedKV:
     def stage(self, source, positions):
         """Prefill: rows older than the hot ring, copied once per source and chunk."""
         ratio = self.sources[source]
-        newest = (int(positions[-1].item()) + 1) // ratio - 1
+        newest = run_ahead.end_position(positions) // ratio - 1
         old = newest - self.hot_rows[source] + 1
         if old > 0:
             self.staging[:old].copy_(self.host[source][:old], non_blocking=True)  # type: ignore[index]

@@ -521,6 +521,13 @@ class BlockPool:
         else:
             self.free_block_queue.append_n(freed_blocks)
 
+    def renew(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Those of the blocks that are free become the last to be handed out."""
+        free = [b for b in blocks if b.ref_cnt == 0 and not b.is_null]
+        for block in free:
+            self.free_block_queue.remove(block)
+        self.free_block_queue.append_n(free)
+
     def evict_blocks(self, block_ids: set[int]) -> None:
         """evict blocks from the prefix cache by their block IDs.
 

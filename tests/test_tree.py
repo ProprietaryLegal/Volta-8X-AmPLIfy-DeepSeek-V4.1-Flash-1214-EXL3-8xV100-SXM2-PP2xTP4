@@ -1,5 +1,5 @@
-"""CPU checks: the kit's digests, that the pages quote docs/speed.json, and that what the scripts use is what was measured and is all here."""
-import hashlib, json, pathlib, re, tomllib, unittest
+"""CPU checks: the kit's digests, that the pages quote docs/speed.json, and that every switch, kernel source and list the scripts use is here."""
+import hashlib, json, pathlib, re, subprocess, sys, tomllib, unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 KIT = ROOT / "kit/EXL3-8CARD-over-PP3KIT23"
@@ -13,41 +13,45 @@ class Tree(unittest.TestCase):
             self.assertEqual(hashlib.sha256((KIT / "files" / path).read_bytes()).hexdigest(), new, path)
 
     def test_pages_match_data(self):
-        d = json.loads((ROOT / "docs/speed.json").read_text())
-        front, full = ((ROOT / p).read_text() for p in ("README.md", "docs/measurements.md"))
-        for r in d["cold_reads"]:
-            self.assertIn(f'| {r["prompt"]} | {r["plain"]["first_token_mean_s"]:.1f} s | {r["final"]["first_token_mean_s"]:.1f} s | '
-                          f'{r["final"]["reading_tok_s"]:,} tok/s | {r["final"]["runs"]} |', front)
-        for r in d["writing"]:
-            self.assertIn(f'| {r["plain"]["mean_tok_s"]} tok/s | {r["final"]["mean_tok_s"]} tok/s |', front)
-        f, s = d["follow_up"], d["short_prompt_first_token_s"]
-        self.assertIn(f'| {f["plain"]["first_token_mean_s"]:.2f} s | {f["final"]["first_token_mean_s"]:.2f} s |', front)
-        self.assertIn(f'| {s["plain"]:.2f} s | {s["final"]:.2f} s |', front)
-        for r in d["strict_comparison"]:
-            self.assertIn(f'{r["gain_pct"]:.2f} %', full)
-            self.assertIn(f'{r["pairs_pct"][0]:.2f}, {r["pairs_pct"][1]:.2f} %', full)
-        for mib in d["four_full_slots"]["peak_mib"].values():
-            for v in mib:
-                self.assertIn(f"{int(v):,}", full)
+        subprocess.run([sys.executable, ROOT / "tools/make_pages.py", "--check"], check=True)
 
-    def test_switches_are_the_measured_ones(self):
-        def read(*files):
-            return dict(l.split("=", 1) for f in files for l in f.read_text().splitlines() if l and l[0] != "#")
-        served, here = read(KIT / "env/base.env", KIT / "env/final.env"), read(ROOT / "config/engine.env")
-        settings, script = read(ROOT / "config/settings.env.example"), (ROOT / "scripts/engine_env.sh").read_text()
-        self.assertEqual(settings["CARD_LIMIT_MIB"], served.pop("VLLM_V41_CARD_LIMIT_MIB"))
-        self.assertIn("VLLM_PP_LAYER_PARTITION=" + served.pop("VLLM_PP_LAYER_PARTITION") + "\n", script)
-        self.assertEqual(here, served)
+    def test_switches(self):
+        lines = [l.split("=", 1) for l in (ROOT / "config/engine.env").read_text().splitlines() if l and l[0] != "#"]
+        here = dict(lines)
+        self.assertEqual(len(here), len(lines), "a switch stands twice")
+        self.assertNotIn("VLLM_V41_STORE", here)
+        for name, value in here.items():
+            self.assertRegex(name, r"^(VLLM|NCCL|OMP|OPENBLAS|TM|CUDA)_[A-Z0-9_]+$")
+            self.assertNotIn("/", value, name)  # paths belong to scripts/engine_env.sh
+        source = "\n".join(p.read_text() for p in (ROOT / "engine/src/vllm").rglob("*.py"))
+        for name in here:
+            if name.startswith("VLLM_V41"):
+                self.assertIn(f'"{name}"', source, "the engine does not read it")
 
     def test_kernel_table(self):
         table = tomllib.loads((ROOT / "kernels/libraries.toml").read_text())["library"]
         for name, row in table.items():
             for source in row["sources"]:
-                here = ROOT / "kernels" / row["at"] / source
+                here = ROOT / "kernels" / row["at"] / source.replace("@kernels", str(ROOT / "kernels"))
                 self.assertTrue(here.is_file() or row["prepare"] == ["s4_source"], f"{name}: {here}")
-        for source in (KIT / "csrc").glob("*.cu"):
-            self.assertEqual(source.read_bytes(), (ROOT / "kernels/exl3" / source.name).read_bytes(), source.name)
-        self.assertIn(f"{len(table)} kernel libraries", (ROOT / "README.md").read_text())
+        for page in ("README.md", "RUNNING.md"):
+            self.assertIn(f"{len(table)} kernel libraries", (ROOT / page).read_text(), page)
+        script = (ROOT / "scripts/engine_env.sh").read_text()
+        for name, row in table.items():
+            if row["to"].startswith("bench/"):
+                self.assertIn("$BUILD_DIR/" + row["to"], script, name)
+
+    def test_model_pages(self):
+        subprocess.run([sys.executable, ROOT / "tools/make_model_pages.py", "--check"], check=True)
+
+    def test_official_experts(self):
+        data = json.loads((ROOT / "config/official-experts.json").read_text())
+        self.assertRegex(data["revision"], r"^[0-9a-f]{40}$")
+        self.assertLessEqual({int(n) for n in data["layers"]}, set(range(40)))
+        for n, row in data["layers"].items():
+            self.assertEqual(row["ids"], sorted(set(row["ids"])), n)
+            self.assertTrue(row["ids"] and 0 <= row["ids"][0] and row["ids"][-1] < 384, n)
+            self.assertEqual([len(d) for d in row["sha256"]], [64] * 4, n)
 
     def test_download_lists(self):
         def rows(name):
@@ -56,7 +60,11 @@ class Tree(unittest.TestCase):
         self.assertEqual(len({r[3] for r in whole}), len(whole))
         for repository, revision, path, name, size, digest in whole:
             self.assertTrue(re.fullmatch(r"[0-9a-f]{40}", revision) and re.fullmatch(r"[0-9a-f]{64}", digest) and int(size) > 0, name)
-        self.assertEqual({r[3] for r in whole if "exl3-L" in r[3]}, {f"model-exl3-L{n:02d}.safetensors" for n in range(40)})
+        split = re.search(r"^VLLM_V41_EXL3_SPLIT=(\w+)$", (ROOT / "config/engine.env").read_text(), re.M)  # the stages whose experts lie in four parts: y the first, p the second
+        stages = split[1] if split else ""
+        experts = {("parts/" if "yp"[n // 20] in stages else "") + f"L{n:02d}-tp{card}.safetensors" for n in range(40) for card in range(4)}
+        self.assertEqual({l.split()[1] for l in (ROOT / "config/experts.sha256").read_text().splitlines() if l[0] != "#"}, experts)
+        self.assertLessEqual({n if n.startswith("parts/") else "experts/" + n for n in experts}, {r[3] for r in rows("model.txt")})
         files = {}
         for name, size, offset, length, digest in rows("weight-ranges.txt"):
             self.assertTrue(re.fullmatch(r"[0-9a-f]{64}", digest), name)

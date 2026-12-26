@@ -23,6 +23,8 @@ class Preparation:
     caller: torch.cuda.Stream
     producer: torch.cuda.Stream
     normalized_ready: torch.cuda.Event
+    # VLLM_V41_ASK6: the index search's queries and weights, made here as well.
+    asked: tuple[Tensor, Tensor] | None = None
 
     def wait_for_index(self) -> None:
         self.caller.wait_event(self.normalized_ready)
@@ -35,16 +37,18 @@ def launch(
     producer: torch.cuda.Stream,
     project: Callable[[], tuple[Tensor, Tensor]],
     prepare: Callable[[Tensor, Tensor], tuple[Tensor, Tensor]],
+    ask: Callable[[Tensor], tuple[Tensor, Tensor]] | None = None,
 ) -> Preparation:
     """The caller retains inputs until the final join in the same forward."""
     caller = torch.cuda.current_stream()
     producer.wait_stream(caller)
     with torch.cuda.stream(producer):
         qr, kv = project()
+        asked = None if ask is None else ask(qr)
         ready = producer.record_event()
         query, window = prepare(qr, kv)
     # These allocations belong to the producer. Their last readers run on
     # the caller, even when the graph reuses a private allocator pool.
-    for output in (qr, query, window):
+    for output in (qr, query, window, *(asked or ())):
         output.record_stream(caller)
-    return Preparation(qr, query, window, caller, producer, ready)
+    return Preparation(qr, query, window, caller, producer, ready, asked)

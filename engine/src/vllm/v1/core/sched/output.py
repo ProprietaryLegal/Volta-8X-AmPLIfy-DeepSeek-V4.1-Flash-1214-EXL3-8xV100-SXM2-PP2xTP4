@@ -5,6 +5,9 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING
 
+from vllm.v1.core.sched.v41_read_slices import ReadStep
+from vllm.v1.v41_shadow import Go, Offer
+
 if TYPE_CHECKING:
     import numpy as np
     import numpy.typing as npt
@@ -56,9 +59,18 @@ class NewRequestData:
         block_ids: tuple[list[int], ...],
         prefill_token_ids: list[int] | None = None,
     ) -> "NewRequestData":
+        prompt_token_ids = request.prompt_token_ids
+        if request.token_row is not None and prefill_token_ids is not None:
+            # VLLM_V41_TOKEN_I32: one array; as the same object it is pickled once.
+            prefill_token_ids = request.token_row.view()
+            prompt_token_ids = (
+                prefill_token_ids
+                if request.num_prompt_tokens == len(prefill_token_ids)
+                else request.token_row.view(request.num_prompt_tokens)
+            )
         return cls(
             req_id=request.request_id,
-            prompt_token_ids=request.prompt_token_ids,
+            prompt_token_ids=prompt_token_ids,
             mm_features=request.mm_features,
             sampling_params=request.sampling_params,
             pooling_params=request.pooling_params,
@@ -276,6 +288,17 @@ class SchedulerOutput:
     # Single-request PP steps can still overlap other requests on other
     # stages. Every rank must select the same wire format from this RPC.
     v41_concurrent: bool = False
+    # VLLM_V41_READ_SLICES: what the workers do in this step (v41_read_slices.py).
+    # None with the switch off.
+    v41_read: ReadStep | None = None
+    # VLLM_V41_TWICE: the requests whose round in this step is run twice
+    # (v41_twice.py). None without an add-on.
+    v41_twice: frozenset[str] | None = None
+    # VLLM_V41_SHADOW (vllm/v1/v41_shadow.py): on a round, that a copy may be
+    # looked for behind it; on the empty step behind it, that its shadow starts.
+    v41_shadow: Offer | Go | None = None
+    # VLLM_V41_SHADOW: this step's round is the shadow that stands: run already.
+    v41_begun: bool = False
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

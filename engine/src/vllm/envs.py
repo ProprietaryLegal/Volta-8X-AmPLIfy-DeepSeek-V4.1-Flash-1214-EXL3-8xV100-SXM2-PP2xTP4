@@ -14,11 +14,73 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from vllm.envs_metadata import bind_env_names, env_var, warn_deprecated_once
 
 if TYPE_CHECKING:
+    VLLM_V41_PROMPT_TAIL: str = "0"
     VLLM_V41_PROMPT_CACHE: str = "0"
+    VLLM_V41_PROMPT_UNPACK: bool = False
+    VLLM_V41_WO_A_OWN: bool = False
+    VLLM_V41_WO_A_BLAS: bool = False
+    VLLM_V41_WO_A_PLACE: bool = False
+    VLLM_V41_JOINED_BLAS: bool = False
+    VLLM_V41_UNPACK16: bool = False
+    VLLM_V41_CALL_ROOMS: bool = False
+    VLLM_V41_FEW_ROWS: bool = False
+    VLLM_V41_QKV_BLAS: bool = False
+    VLLM_V41_TURN_ROWS: int = 0
+    VLLM_V41_TURN_GATE: bool = False
+    VLLM_V41_TURN_GATE_NEAR: bool = False
+    VLLM_V41_TURN_GATE_LEAN: bool = False
+    VLLM_V41_ALLOC_GROW: bool = False
+    VLLM_V41_HC_QUARTER: bool = False
+    VLLM_V41_QUARTER_FROM: int = 0
+    VLLM_V41_LET_GO: bool = False
+    VLLM_V41_LAST_ROWS: str = "0"
+    VLLM_V41_TAP_ROWS: bool = False
+    VLLM_V41_DRAFT_FEW_ROWS: bool = False
+    VLLM_V41_DRAFT_ONE_FORM: bool = False
+    VLLM_V41_INDEX_ONE_BLOCK: bool = False
+    VLLM_V41_ATTEND_IN_PLACE: bool = False
+    VLLM_V41_START_ROWS: int = 0
+    VLLM_V41_RESTING_CHAT: bool = False
     VLLM_V41_PP_CONTROL_AHEAD: bool = True
     VLLM_V41_PP_HOSTGAP_TIMING: bool = False
     VLLM_V41_PP_ALIGN_BURSTS: bool = False
+    VLLM_V41_ALIGN_MANY: bool = False
+    VLLM_V41_READ_FEWEST: bool = False
     VLLM_V41_PP_GATHER6: bool = False
+    VLLM_V41_PP_HOP6: bool = False
+    VLLM_V41_PP_HOP_STREAM_WAIT: bool = False
+    VLLM_V41_ONE_SPLIT: bool = False
+    VLLM_V41_PP_RUN_AHEAD: bool = False
+    VLLM_V41_TC_BEHIND: bool = False
+    VLLM_V41_WORKER_CORE: bool = False
+    VLLM_V41_SAME_BUFFER: bool = False
+    VLLM_V41_INPUTS_AHEAD: str = "0"
+    VLLM_V41_SHADOW: bool = False
+    VLLM_V41_COPY_GUESSES: int = 0
+    VLLM_V41_PP_BULK: str = "0"
+    VLLM_V41_LOAD_GROW: bool = False
+    VLLM_V41_READ_HALF: bool = False
+    VLLM_V41_SLOT_GRAPHS_SHARE: bool = False
+    VLLM_V41_THREAD_STACK: int | None = None
+    VLLM_V41_RINGS_BESIDE: bool = False
+    VLLM_V41_PP_EARLY: str = "0"
+    VLLM_V41_PP_EARLY6: bool = False
+    VLLM_V41_ROUND_AHEAD: bool = False
+    VLLM_V41_KEPT_FIRST: bool = False
+    VLLM_V41_PP_IN_PLACE: bool = False
+    VLLM_V41_PP_OWN_QUARTER: bool = False
+    VLLM_V41_PP_LET_GO: bool = False
+    VLLM_V41_READ_SLICES: str = "0"
+    VLLM_V41_READ_SLICES_CALM: float = 60.0
+    VLLM_V41_COMPANY_FILE: str | None = None
+    VLLM_V41_TWICE: str = ""
+    VLLM_V41_TWICE_HOW: str = ""
+    VLLM_V41_TWICE_SAID: str = ""
+    VLLM_V41_TWICE_READS: int = 0
+    VLLM_V41_TWICE6: bool = False
+    VLLM_V41_TWICE_MIX: bool = False
+    VLLM_V41_PP_SIX_BULK: bool = False
+    VLLM_V41_PP_NO_NCCL: bool = False
     VLLM_V41_ATTN_HOT_DECODE: bool = False
     VLLM_V41_ATTN_HOT_TAIL: bool = False
     VLLM_V41_ATTN_PREFILL_IDS: bool = False
@@ -31,9 +93,92 @@ if TYPE_CHECKING:
     VLLM_V41_HC_PREFILL_PROJECT: bool = False
     VLLM_V41_ENGRAM_DMA: bool = False
     VLLM_V41_ENGRAM_UNPACK: bool = False
+    VLLM_V41_ENGRAM_QUARTER: bool = False
+    VLLM_V41_ENGRAM_ASK_BESIDE: bool = False
+    VLLM_V41_ENGRAM_QUICK: bool = False
+    VLLM_V41_ENGRAM_MAPPED: bool = False
+    VLLM_V41_START_SIDE: bool = False
+    VLLM_V41_OPEN6: bool = False
+    VLLM_V41_ENGRAM_BESIDE: bool = False
+    VLLM_V41_ENGRAM_DOOR: bool = False
+    VLLM_V41_MIX_BESIDE: bool = False
+    VLLM_V41_TAP_BESIDE: bool = False
+    VLLM_V41_GRAPH_OUTPUT: bool = False
     VLLM_V41_EXPERT_W2_K80: bool = False
     VLLM_V41_INDEX_ROWS: bool = False
+    VLLM_V41_INDEX_PUSH: str = "0"
+    VLLM_V41_INDEX_LONG: str = "0"
+    VLLM_V41_INDEX_TWO: bool = False
+    VLLM_V41_INDEX_PACKED: bool = False
+    VLLM_V41_INDEX_PLACE: str = "0"
+    VLLM_V41_DRAFT_CONTEXT_ROWS: bool = False
+    VLLM_V41_DRAFT_WINDOW_FIRST: bool = False
+    VLLM_V41_HOST_ROWS: bool = False
+    VLLM_V41_EDGE_ROWS: bool = False
+    VLLM_V41_STEP_ROPE: bool = False
+    VLLM_V41_ATTN_LANE: int = 0
+    VLLM_V41_WINDOW_LANE: bool = False
+    VLLM_V41_JOINED_SWIGLU: bool = False
+    VLLM_V41_NORM_ONE: bool = False
+    VLLM_V41_ROWS_ONE: bool = False
+    VLLM_V41_NORM_ROWS: bool = False
+    VLLM_V41_OWN_INPUTS: bool = False
+    VLLM_V41_FFN_SUM: bool = False
+    VLLM_V41_HC_FOLD: bool = False
+    VLLM_V41_DRAFT_CHAIN: bool = False
+    VLLM_V41_DRAFT_SLIM5: bool = False
+    VLLM_V41_ACCEPT_SHARD: bool = False
+    VLLM_V41_ACCEPT_TEMP: bool = False
+    VLLM_V41_TAIL6: bool = False
+    VLLM_V41_BOOKS6: bool = False
+    VLLM_V41_PROMPT_KEYS: bool = False
+    VLLM_V41_GUESS6: str = ""
+    VLLM_V41_DRAFT_SETTLE5: bool = False
+    VLLM_V41_DRAFT_ATTEND5: bool = False
+    VLLM_V41_DRAFT_DOWN5: bool = False
+    VLLM_V41_ONE_CHOICE: bool = False
+    VLLM_V41_FOUR_ALIKE: str = ""
+    VLLM_V41_ROUND_CLOCK: str = ""
+    VLLM_V41_DRAFT_TOKENS: bool = False
+    VLLM_V41_LIVE_ROWS: float = 0.0
+    VLLM_V41_MAX_COUPLING: bool = False
+    VLLM_V41_BLOCK_CHECK: float = 0.0
+    VLLM_V41_NON_BOS_GUARD: bool = False
+    VLLM_V41_SETTLE6: bool = False
+    VLLM_V41_SKIP_SPLIT: bool = False
+    VLLM_V41_SKIP_KEYS: bool = False
+    VLLM_V41_PP_ROUND_AS: str = ""
+    VLLM_V41_LOAD_AHEAD: bool = False
+    VLLM_V41_ATTEND6: bool = False
+    VLLM_V41_SLIM6: bool = False
+    VLLM_V41_SLIM_EXPERTS6: bool = False
+    VLLM_V41_LEAN6: bool = False
+    VLLM_V41_DOWN6: bool = False
+    VLLM_V41_DOWN_Q5: bool = False
+    VLLM_V41_DOWN_WIDE: bool = False
+    VLLM_V41_SLIM_ATTEND6: bool = False
+    VLLM_V41_SLIM_SETTLE6: bool = False
+    VLLM_V41_SLIM_ROUTE6: bool = False
+    VLLM_V41_SPLIT_QKV6: bool = False
+    VLLM_V41_PAIR6: bool = False
+    VLLM_V41_WIDE6: bool = False
+    VLLM_V41_ASK6: bool = False
+    VLLM_V41_KEYS6: bool = False
+    VLLM_V41_CHOOSE6: bool = False
+    VLLM_V41_TURN_ATTEND6: bool = False
+    VLLM_V41_TURN2: bool = False
+    VLLM_V41_NEAR6: bool = False
+    VLLM_V41_LATE6: bool = False
+    VLLM_V41_UNIT6: bool = False
+    VLLM_V41_ROUTE4: bool = False
+    VLLM_V41_INDEX_OWN6: bool = False
+    VLLM_V41_INDEX_BLOCKS: bool = False
+    VLLM_V41_SEEK6: bool = False
+    VLLM_V41_BEST6: bool = False
     VLLM_V41_HC_ROWS: bool = False
+    VLLM_V41_ROWS_EXCHANGE: str = "0"
+    VLLM_V41_WIRES: str = "0"
+    VLLM_V41_BOARD: str = "0"
     VLLM_V41_GATE_ROWS: bool = False
     VLLM_V41_QKV_ROWS: bool = False
     VLLM_V41_C2_ROWS: bool = False
@@ -44,6 +189,7 @@ if TYPE_CHECKING:
     VLLM_V41_INDEX_PREFILL: bool = False
     VLLM_V41_SCORE_PUSH6: bool = False
     VLLM_V41_PREP_SIDE6: bool = False
+    VLLM_V41_HIGH_BESIDE: bool = False
     VLLM_V41_TILE_KV6: bool = False
     VLLM_V41_ATTN_QK6: bool = False
     VLLM_V41_ATTN_PV_DECODE: bool = False
@@ -59,6 +205,8 @@ if TYPE_CHECKING:
     VLLM_V41_GROUP6: bool = False
     VLLM_V41_GROUP_PREFILL: bool = False
     VLLM_V41_EXL3: bool = False
+    VLLM_V41_EXL3_NATIVE: str = ""
+    VLLM_V41_EXL3_NATIVE_SIDE: bool = False
     VLLM_V41_EXPERT_DECODE: bool = False
     VLLM_V41_EXPERT6_W13: bool = False
     VLLM_V41_EXPERT6_W2: bool = False
@@ -80,6 +228,13 @@ if TYPE_CHECKING:
     VLLM_V41_EXPERT_INTER_FULL: bool = False
     VLLM_V41_EXPERT_PREFILL: bool = False
     VLLM_V41_DETOK_TAIL: bool = False
+    VLLM_V41_TOKEN_I32: bool = False
+    VLLM_V41_IDS_ONCE: bool = False
+    VLLM_V41_FORMS: bool = False
+    VLLM_V41_FRONT_LEAN: bool = False
+    VLLM_V41_KEPT_CHAT: bool = False
+    VLLM_V41_BLOCKS_I32: bool = False
+    VLLM_V41_ENCODE_THREADS: int = 0
     VLLM_V41_ENCODING_1214: bool = False
     VLLM_SM70_DEBUG: set[str] = set()
     VLLM_SM70_E4M3_LONG_ATTENTION: str | None = None
@@ -1565,8 +1720,270 @@ def _get_weight_load_max_split_scope() -> bool:
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    "VLLM_V41_PROMPT_TAIL": env_var(
+        lambda: env_with_choices("VLLM_V41_PROMPT_TAIL", "0", ["0", "2", "3"])(),
+        description="Run the last two or three Y layers on P for early 4092-row reads.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PROMPT_UNPACK": env_var(
+        lambda: env_with_choices("VLLM_V41_PROMPT_UNPACK", "0", ["0", "1"])() == "1",
+        description="Unpack a prompt step's wq_b and wo_b to FP16 for one multiply where none is kept ready.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_WO_A_OWN": env_var(
+        lambda: env_with_choices("VLLM_V41_WO_A_OWN", "0", ["0", "1"])() == "1",
+        description="In a prompt step multiply each O group by its own columns of wo_a alone.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_WO_A_BLAS": env_var(
+        lambda: env_with_choices("VLLM_V41_WO_A_BLAS", "0", ["0", "1"])() == "1",
+        description="Multiply wo_a in FP16 at every row count of a prompt step above 64, as full chunks do.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_WO_A_PLACE": env_var(
+        lambda: env_with_choices("VLLM_V41_WO_A_PLACE", "0", ["0", "1"])() == "1",
+        description="Multiply wo_a's groups where their rows and results lie, without copies around cuBLAS.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_UNPACK16": env_var(
+        lambda: env_with_choices("VLLM_V41_UNPACK16", "0", ["0", "1"])() == "1",
+        description="Unpack a prompt step's packed dense matrices to FP16 in one pass instead of two.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_CALL_ROOMS": env_var(
+        lambda: env_with_choices("VLLM_V41_CALL_ROOMS", "0", ["0", "1"])() == "1",
+        description="A prompt step's rooms for unpacked and restored dense matrices only for the multiply that uses them; needs VLLM_V41_UNPACK16.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_QKV_BLAS": env_var(
+        lambda: env_with_choices("VLLM_V41_QKV_BLAS", "0", ["0", "1"])() == "1",
+        description="Multiply a prompt step's wq_a and wkv as one FP16 matrix through cuBLAS, on a card's own quarter of the rows.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_JOINED_BLAS": env_var(
+        lambda: env_with_choices("VLLM_V41_JOINED_BLAS", "0", ["0", "1"])() == "1",
+        description="Multiply the shared expert's gate and up in one FP16 matrix by a fixed cuBLAS program where torch.mm is not exact.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_FEW_ROWS": env_var(
+        lambda: env_with_choices("VLLM_V41_FEW_ROWS", "0", ["0", "1"])() == "1",
+        description="Multiply the FP16 matrices of a prompt step of few rows in tiles smaller than cuBLAS's, with its bytes.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_LET_GO": env_var(
+        lambda: env_with_choices("VLLM_V41_LET_GO", "0", ["0", "1"])() == "1",
+        description="Give a V4.1 prompt chunk's working tensors back at their last use, and make them no earlier than they are read.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_LAST_ROWS": env_var(
+        lambda: os.getenv("VLLM_V41_LAST_ROWS", "0"),
+        description="Near a V4.1 prompt's end run the layers behind the last KV source on fewer rows: cone (every row that is read later) or a number of rows from 128 (they see no row before these); 0 is off.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TAP_ROWS": env_var(
+        lambda: env_with_choices("VLLM_V41_TAP_ROWS", "0", ["0", "1"])() == "1",
+        description="Of a V4.1 prompt chunk's three taps for the drafter keep only the rows the drafter reads (needs VLLM_V41_DRAFT_CONTEXT_ROWS=1).",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 DSpark",),
+        user_visible=False,
+    ),
+    "VLLM_V41_DRAFT_FEW_ROWS": env_var(
+        lambda: env_with_choices("VLLM_V41_DRAFT_FEW_ROWS", "0", ["0", "1"])() == "1",
+        description="Size the V4.1 drafter's two row buffers for rounds and short steps instead of a whole prompt chunk.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 DSpark",),
+        user_visible=False,
+    ),
+    "VLLM_V41_DRAFT_ONE_FORM": env_var(
+        lambda: env_with_choices("VLLM_V41_DRAFT_ONE_FORM", "0", ["0", "1"])() == "1",
+        description="Keep the V4.1 drafter's dense matrices only in the form its own kernels read (needs VLLM_V41_DRAFT_CHAIN=1).",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 DSpark",),
+        user_visible=False,
+    ),
+    "VLLM_V41_INDEX_ONE_BLOCK": env_var(
+        lambda: env_with_choices("VLLM_V41_INDEX_ONE_BLOCK", "0", ["0", "1"])() == "1",
+        description="A prompt's index selection holds one block's scores at a time, the four cards' sum written back in place.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 prefill",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ATTEND_IN_PLACE": env_var(
+        lambda: env_with_choices("VLLM_V41_ATTEND_IN_PLACE", "0", ["0", "1"])() == "1",
+        description="A prompt's attention writes its answer over the query and gives up its input once read (needs VLLM_V41_LET_GO=1).",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 prefill",),
+        user_visible=False,
+    ),
+    "VLLM_V41_START_ROWS": env_var(
+        lambda: int(os.getenv("VLLM_V41_START_ROWS", "0")),
+        description="Rows of the engine's trial run at start; 0 = the longest step. Needs a fixed KV cache size.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_RESTING_CHAT": env_var(
+        lambda: env_with_choices("VLLM_V41_RESTING_CHAT", "0", ["0", "1"])() == "1",
+        description="Keep in the window pool the blocks a resting V4.1 chat's next turn starts from.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 scheduler",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ALLOC_GROW": env_var(
+        lambda: env_with_choices("VLLM_V41_ALLOC_GROW", "0", ["0", "1"])() == "1",
+        description="After warm-up take a prompt's working memory from one stretch of addresses that grows (expandable segments).",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TURN_GATE": env_var(
+        lambda: env_with_choices("VLLM_V41_TURN_GATE", "0", ["0", "1"])() == "1",
+        description="A prompt step's router and compressor multiplies (FP32) on each card for its own quarter of the rows, by cuBLAS programs that give the whole's bytes; the cards exchange the chosen experts (vllm/models/deepseek_v41/turn_gate.py).",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TURN_GATE_NEAR": env_var(
+        lambda: env_with_choices("VLLM_V41_TURN_GATE_NEAR", "0", ["0", "1"])() == "1",
+        description="Beside VLLM_V41_TURN_GATE: a card multiplies its quarter of a turn's rows alone, at the row counts where that is no less exact than the whole; the last bits of these FP32 sums are another order's.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TURN_GATE_LEAN": env_var(
+        lambda: env_with_choices("VLLM_V41_TURN_GATE_LEAN", "0", ["0", "1"])() == "1",
+        description="Beside VLLM_V41_TURN_GATE: the same words with fewer launches around the cards' exchange (the router writes into what travels; one copy orders all that arrived).",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_QUARTER": env_var(
+        lambda: env_with_choices("VLLM_V41_HC_QUARTER", "0", ["0", "1"])() == "1",
+        description="Hold on each card only its own quarter of a V4.1 prompt chunk's residual, through both stages and between them.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_QUARTER_FROM": env_var(
+        lambda: int(os.getenv("VLLM_V41_QUARTER_FROM", "0")),
+        description="Beside VLLM_V41_HC_QUARTER: the fewest rows of a V4.1 prompt step whose residual the four cards share, 266 to 767, and that leaves the first stage in parts (VLLM_V41_PP_EARLY). 0: 768. The bytes are the same.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TURN_ROWS": env_var(
+        lambda: int(os.getenv("VLLM_V41_TURN_ROWS", "0")),
+        description="From this many rows on a prompt step shorter than 4092 also splits its replicated projections among the four cards; 0 is off.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
     "VLLM_V41_PROMPT_CACHE": env_var(
-        lambda: env_with_choices("VLLM_V41_PROMPT_CACHE", "0", ["0", "1", "2"])(),
+        lambda: env_with_choices(
+            "VLLM_V41_PROMPT_CACHE", "0", ["0", "1", "2", "3", "4"]
+        )(),
         description="Borrow free V4.1 KV pages for restored prompt weights.",
         category="experimental",
         declared_default="0",
@@ -1608,6 +2025,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("DeepSeek V4.1 PP3 scheduler",),
         user_visible=False,
     ),
+    "VLLM_V41_READ_FEWEST": env_var(
+        lambda: env_with_choices("VLLM_V41_READ_FEWEST", "0", ["0", "1"])() == "1",
+        description="Of several V4.1 prompts being read, read the one with the fewest rows left to its end first.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 scheduler",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ALIGN_MANY": env_var(
+        lambda: env_with_choices("VLLM_V41_ALIGN_MANY", "0", ["0", "1"])() == "1",
+        description="Align nearby V4.1 prompt reads in groups of up to eight.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 PP3 scheduler",),
+        user_visible=False,
+    ),
     "VLLM_V41_PP_GATHER6": env_var(
         lambda: env_with_choices("VLLM_V41_PP_GATHER6", "0", ["0", "1"])() == "1",
         description="Pack six-row transfers between the last two V4.1 stages.",
@@ -1616,6 +2053,346 @@ environment_variables: dict[str, Callable[[], Any]] = {
         effective_default="False",
         automatic_conditions=(),
         acceleration_paths=("DeepSeek V4.1 lean PP hand-off",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TC_BEHIND": env_var(
+        lambda: env_with_choices("VLLM_V41_TC_BEHIND", "0", ["0", "1"])() == "1",
+        description="The host does not wait for its card when it reads the counters of VLLM_V41_INDEX_TC; a later indexer call prints them (vllm/models/deepseek_v41/index_tiled.py).",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_RUN_AHEAD": env_var(
+        lambda: env_with_choices("VLLM_V41_PP_RUN_AHEAD", "0", ["0", "1"])() == "1",
+        description="Launch and hand off short V4.1 prompt steps without host stops.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 lean PP hand-off",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_SIX_BULK": env_var(
+        lambda: env_with_choices("VLLM_V41_PP_SIX_BULK", "0", ["0", "1"])() == "1",
+        description="Where V4.1 stages share cards, hand six-row rounds on by copy engines too.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 lean PP hand-off",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_NO_NCCL": env_var(
+        lambda: env_with_choices("VLLM_V41_PP_NO_NCCL", "0", ["0", "1"])() == "1",
+        description="Hand every V4.1 step to the next board by PP_HOP6 and PP_BULK, and make no NCCL communicator between boards.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 lean PP hand-off",),
+        user_visible=False,
+    ),
+    "VLLM_V41_SAME_BUFFER": env_var(
+        lambda: env_with_choices("VLLM_V41_SAME_BUFFER", "0", ["0", "1"])() == "1",
+        description="A per-chat table that did not change since the last step keeps its host buffer.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 host launches",),
+        user_visible=False,
+    ),
+    "VLLM_V41_WORKER_CORE": env_var(
+        lambda: env_with_choices("VLLM_V41_WORKER_CORE", "0", ["0", "1"])() == "1",
+        description="Keep each worker's launching thread on a processor core of its own.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 host launches",),
+        user_visible=False,
+    ),
+    "VLLM_V41_INPUTS_AHEAD": env_var(
+        env_with_choices("VLLM_V41_INPUTS_AHEAD", "0", ["0", "1", "check"]),
+        description="Launch the next V4.1 decode round's inputs behind the round's result.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 decode",),
+        user_visible=False,
+    ),
+    "VLLM_V41_SHADOW": env_var(
+        lambda: env_with_choices("VLLM_V41_SHADOW", "0", ["0", "1"])() == "1",
+        description="The first stage runs a chat's next round on tokens copied from the chat while the last stage still checks this one.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 decode",),
+        user_visible=False,
+    ),
+    "VLLM_V41_COPY_GUESSES": env_var(
+        lambda: int(os.getenv("VLLM_V41_COPY_GUESSES", "0")),
+        description="Four of a round's guesses are copied from the chat where at least this many tokens before them stood there already and the drafter's first guess agrees. 0: off.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 decode",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_EARLY6": env_var(
+        lambda: env_with_choices("VLLM_V41_PP_EARLY6", "0", ["0", "1"])() == "1",
+        description="Send a six-row round's residual inside the first stage's graph beside its last experts, and only their output behind them.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 lean PP hand-off",),
+        user_visible=False,
+    ),
+    "VLLM_V41_KEPT_FIRST": env_var(
+        lambda: env_with_choices("VLLM_V41_KEPT_FIRST", "0", ["0", "1"])() == "1",
+        description="Send a round's kept tokens and counts to the first board before the drafter runs, its drafts behind them. Needs VLLM_V41_PP_HOP6 and VLLM_V41_INPUTS_AHEAD.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ROUND_AHEAD": env_var(
+        lambda: env_with_choices("VLLM_V41_ROUND_AHEAD", "0", ["0", "1"])() == "1",
+        description="The first stage launches a lone chat's next round behind its prepared inputs, before the round's step arrives.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 lean PP hand-off",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_EARLY": env_var(
+        env_with_choices("VLLM_V41_PP_EARLY", "0", ["0", "1", "check"]),
+        description="Send a turn's residual before the first stage's last half layers and only their outputs behind it.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 lean PP hand-off",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_IN_PLACE": env_var(
+        lambda: env_with_choices("VLLM_V41_PP_IN_PLACE", "0", ["0", "1"])() == "1",
+        description="Gather a V4.1 prompt chunk straight into the runner's input buffers, without a second copy.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 lean PP hand-off",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_OWN_QUARTER": env_var(
+        lambda: env_with_choices("VLLM_V41_PP_OWN_QUARTER", "0", ["0", "1"])() == "1",
+        description="Send a V4.1 prompt chunk from a copy of the card's quarter, so that the whole residual can go.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 lean PP hand-off",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_LET_GO": env_var(
+        lambda: env_with_choices("VLLM_V41_PP_LET_GO", "0", ["0", "1"])() == "1",
+        description="A sent V4.1 prompt chunk's copies go back as soon as the copy engine has read them, not when the next chunk leaves (needs VLLM_V41_PP_BULK=1, VLLM_V41_PP_OWN_QUARTER=1).",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 lean PP hand-off",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_BULK": env_var(
+        env_with_choices("VLLM_V41_PP_BULK", "0", ["0", "1", "check"]),
+        description="Hand V4.1 prompt steps on by copy engines, without a kernel.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 lean PP hand-off",),
+        user_visible=False,
+    ),
+    "VLLM_V41_THREAD_STACK": env_var(
+        lambda: int(value) if (value := os.getenv("VLLM_V41_THREAD_STACK", "")) else None,
+        description="Bytes of stack a thread that a worker's CUDA context starts with (CUDA's own: 1,024, 160 MiB of a V100). CUDA raises it by itself for a program that needs more. Under 832 only where no step runs NCCL. Unset: untouched.",
+        category="experimental",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 card memory",),
+        user_visible=False,
+    ),
+    "VLLM_V41_SLOT_GRAPHS_SHARE": env_var(
+        lambda: env_with_choices("VLLM_V41_SLOT_GRAPHS_SHARE", "0", ["0", "1"])() == "1",
+        description="Capture every slot's rounds on one stream and into one graph pool, so that the slots share cuBLAS's workspace and the rounds' own memory.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 card memory",),
+        user_visible=False,
+    ),
+    "VLLM_V41_READ_HALF": env_var(
+        lambda: env_with_choices("VLLM_V41_READ_HALF", "0", ["0", "1"])() == "1",
+        description="On two boards, in a lone long read, make the attention half of the first board's layers on the second board, three prompt chunks a step.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 prompt read",),
+        user_visible=False,
+    ),
+    "VLLM_V41_LOAD_GROW": env_var(
+        lambda: env_with_choices("VLLM_V41_LOAD_GROW", "0", ["0", "1"])() == "1",
+        description="Lay the weights end to end in one stretch of addresses that grows (expandable segments), without holes between them.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 card memory",),
+        user_visible=False,
+    ),
+    "VLLM_V41_RINGS_BESIDE": env_var(
+        lambda: env_with_choices("VLLM_V41_RINGS_BESIDE", "0", ["0", "1"])() == "1",
+        description="Copy a prompt's window rings to host memory beside the head, the drafts and the hand-off instead of before them.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_READ_SLICES": env_var(
+        env_with_choices("VLLM_V41_READ_SLICES", "0", ["0", "15", "30"]),
+        description="Read a prompt in parts of so many ms, with a round of every writing chat between them.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 scheduling",),
+        user_visible=False,
+    ),
+    "VLLM_V41_READ_SLICES_CALM": env_var(
+        lambda: float(os.getenv("VLLM_V41_READ_SLICES_CALM", "60")),
+        description="Cut a lone read too while two chats were seen side by side within so many seconds.",
+        category="experimental",
+        declared_default="60.0",
+        effective_default="60.0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 scheduling",),
+        user_visible=False,
+    ),
+    "VLLM_V41_COMPANY_FILE": env_var(
+        lambda: os.getenv("VLLM_V41_COMPANY_FILE", None),
+        description="A file read while no request is open: slices=0|1 groups=0|1.",
+        category="experimental",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 scheduling",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TWICE": env_var(
+        lambda: os.getenv("VLLM_V41_TWICE", ""),
+        description="Folder of a think-twice add-on; loaded at start, used only where a request or the default says so.",
+        category="experimental",
+        declared_default="''",
+        effective_default="''",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 think twice",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TWICE_HOW": env_var(
+        lambda: os.getenv("VLLM_V41_TWICE_HOW", ""),
+        description="Think twice: 'passes=2 push=0.3 stop=0'; what is not named keeps that default.",
+        category="experimental",
+        declared_default="''",
+        effective_default="''",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 think twice",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TWICE_SAID": env_var(
+        lambda: os.getenv("VLLM_V41_TWICE_SAID", ""),
+        description="Think twice: a file that keeps the default, on or off, over a restart.",
+        category="experimental",
+        declared_default="''",
+        effective_default="''",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 think twice",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TWICE_READS": env_var(
+        lambda: int(os.getenv("VLLM_V41_TWICE_READS", "0")),
+        description="Think twice: so many of a prompt's last rows are read through every pass; 0: a prompt is read once.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 think twice",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TWICE6": env_var(
+        lambda: env_with_choices("VLLM_V41_TWICE6", "0", ["0", "1"])() == "1",
+        description="Think twice: an add-on's corrections of a round in ten small launches a layer in place of PyTorch's fourteen.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 think twice",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TWICE_MIX": env_var(
+        lambda: env_with_choices("VLLM_V41_TWICE_MIX", "0", ["0", "1"])() == "1",
+        description="Think twice: from pass to pass in five launches in place of PyTorch's fifty.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 think twice",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_HOP6": env_var(
+        lambda: env_with_choices("VLLM_V41_PP_HOP6", "0", ["0", "1"])() == "1",
+        description="Hand six-row V4.1 steps between boards with one kernel a side.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 lean PP hand-off",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_HOP_STREAM_WAIT": env_var(
+        lambda: env_with_choices("VLLM_V41_PP_HOP_STREAM_WAIT", "0", ["0", "1"])() == "1",
+        description="Where two workers share a card, PP_HOP6 waits in the stream.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 lean PP hand-off",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ONE_SPLIT": env_var(
+        lambda: env_with_choices("VLLM_V41_ONE_SPLIT", "0", ["0", "1"])() == "1",
+        description="Where two workers share a card, one shared-memory split for every launch.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 stages that share cards",),
         user_visible=False,
     ),
     "VLLM_V41_EXPERT6_W13": env_var(
@@ -1908,6 +2685,96 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("DeepSeek V4.1 V100 kernels",),
         user_visible=False,
     ),
+    "VLLM_V41_ENGRAM_QUICK": env_var(
+        lambda: env_with_choices("VLLM_V41_ENGRAM_QUICK", "0", ["0", "1"])() == "1",
+        description="Read a decode round's Engram rows without waking a thread pool.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ENGRAM_MAPPED": env_var(
+        lambda: env_with_choices("VLLM_V41_ENGRAM_MAPPED", "0", ["0", "1"])() == "1",
+        description="Copy Engram rows from a mapping of the tables' file instead of reading each by a call. Needs VLLM_V41_ENGRAM_QUICK.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_OPEN6": env_var(
+        lambda: env_with_choices("VLLM_V41_OPEN6", "0", ["0", "1"])() == "1",
+        description="Open a decode round and read its Engram rows on the first stage in five launches in place of some fifty.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ENGRAM_BESIDE": env_var(
+        lambda: env_with_choices("VLLM_V41_ENGRAM_BESIDE", "0", ["0", "1"])() == "1",
+        description="Look up and project a decode round's Engram rows beside the layers before them. Needs VLLM_V41_OPEN6.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TAP_BESIDE": env_var(
+        lambda: env_with_choices("VLLM_V41_TAP_BESIDE", "0", ["0", "1"])() == "1",
+        description="Average a decode round's residual for the drafter beside the attention of the layer it is tapped at. Needs VLLM_V41_PUSH_HC6.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ENGRAM_DOOR": env_var(
+        lambda: env_with_choices("VLLM_V41_ENGRAM_DOOR", "0", ["0", "1"])() == "1",
+        description="Let one block wait for a round's Engram rows beside the layers, in front of the launch that takes them. Needs VLLM_V41_ENGRAM_BESIDE.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_MIX_BESIDE": env_var(
+        lambda: env_with_choices("VLLM_V41_MIX_BESIDE", "0", ["0", "1"])() == "1",
+        description="Make a layer's first hyper-connection coefficients beside its attention. Needs VLLM_V41_PUSH_HC6.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_GRAPH_OUTPUT": env_var(
+        lambda: env_with_choices("VLLM_V41_GRAPH_OUTPUT", "0", ["0", "1"])() == "1",
+        description="Hand on the tensors a whole decode round's graph wrote, without copies into the buffers that all graph sizes share.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_START_SIDE": env_var(
+        lambda: env_with_choices("VLLM_V41_START_SIDE", "0", ["0", "1"])() == "1",
+        description="Write a decode forward's bookkeeping beside its first layer.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
     "VLLM_V41_ENGRAM_DMA": env_var(
         lambda: env_with_choices("VLLM_V41_ENGRAM_DMA", "0", ["0", "1"])() == "1",
         description="Copy contiguous prompt Engram requests on the current stream.",
@@ -1928,9 +2795,669 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("DeepSeek V4.1 V100 kernels",),
         user_visible=False,
     ),
+    "VLLM_V41_ENGRAM_ASK_BESIDE": env_var(
+        lambda: env_with_choices("VLLM_V41_ENGRAM_ASK_BESIDE", "0", ["0", "1"])() == "1",
+        description="Copy a prompt step's Engram ids to the reader on a stream of their own. Needs VLLM_V41_ENGRAM_DMA.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 Engram prompt payload",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ENGRAM_QUARTER": env_var(
+        lambda: env_with_choices("VLLM_V41_ENGRAM_QUARTER", "0", ["0", "1"])() == "1",
+        description="Each card fetches a quarter of a prompt step's packed Engram rows from host memory; the board's links join them.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
     "VLLM_V41_EXPERT_W2_K80": env_var(
         lambda: env_with_choices("VLLM_V41_EXPERT_W2_K80", "0", ["0", "1"])() == "1",
         description="Group the prompt expert down projection by its 80-value partial sums.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_DRAFT_SLIM5": env_var(
+        lambda: env_with_choices("VLLM_V41_DRAFT_SLIM5", "0", ["0", "1"])() == "1",
+        description="The V4.1 drafter's matrices, router and window attention in small programs, same bytes (kernels/v41draft5). Needs VLLM_V41_DRAFT_CHAIN.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_DRAFT_CHAIN": env_var(
+        lambda: env_with_choices("VLLM_V41_DRAFT_CHAIN", "0", ["0", "1"])() == "1",
+        description="Run the V4.1 drafter's three layers on their own SM70 kernels.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ACCEPT_SHARD": env_var(
+        lambda: env_with_choices("VLLM_V41_ACCEPT_SHARD", "0", ["0", "1"])() == "1",
+        description="Check a round's drafts from the four vocabulary shards in one launch.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ROUND_CLOCK": env_var(
+        lambda: os.getenv("VLLM_V41_ROUND_CLOCK", ""),
+        description="Folder for the times of the parts of a decode round, by process and card. For measuring only.",
+        category="debug",
+        declared_default="",
+        effective_default="",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_FOUR_ALIKE": env_var(
+        lambda: os.getenv("VLLM_V41_FOUR_ALIKE", ""),
+        description="Folder for the records of rounds in which the four cards of a stage are not alike; such a round ends the serving.",
+        category="debug",
+        declared_default="",
+        effective_default="",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_GUESS6": env_var(
+        lambda: os.getenv("VLLM_V41_GUESS6", ""),
+        description="The file of the drafter's coarse output head: its last norm, its head and the five guesses in two launches, exact scores for the leaders only (vllm/models/deepseek_v41/guess6.py); needs VLLM_V41_DRAFT_TOKENS and VLLM_V41_MAX_COUPLING.",
+        category="experimental",
+        declared_default="",
+        effective_default="",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_DRAFT_SETTLE5": env_var(
+        lambda: env_with_choices("VLLM_V41_DRAFT_SETTLE5", "0", ["0", "1"])() == "1",
+        description="Between two halves of a layer of the drafter one launch in place of two (vllm/models/deepseek_v41/draft_chain.py, kernels/v41settle5); needs VLLM_V41_DRAFT_CHAIN.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_DRAFT_ATTEND5": env_var(
+        lambda: env_with_choices("VLLM_V41_DRAFT_ATTEND5", "0", ["0", "1"])() == "1",
+        description="The attention of a layer of the drafter in one launch in place of seven (vllm/models/deepseek_v41/draft_chain.py, kernels/v41attend5); needs VLLM_V41_DRAFT_CHAIN.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_DRAFT_DOWN5": env_var(
+        lambda: env_with_choices("VLLM_V41_DRAFT_DOWN5", "0", ["0", "1"])() == "1",
+        description="The end of the expert half of a layer of the drafter in one launch in place of three (vllm/models/deepseek_v41/draft_chain.py, kernels/v41down5); needs VLLM_V41_DRAFT_CHAIN.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_BOOKS6": env_var(
+        lambda: env_with_choices("VLLM_V41_BOOKS6", "0", ["0", "1"])() == "1",
+        description="Between the choice of a round's tokens and the drafter one launch: the request's books, the drafter's inputs and its context keys (vllm/models/deepseek_v41/tail6.py); needs VLLM_V41_TAIL6 and VLLM_V41_ACCEPT_SHARD.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TAIL6": env_var(
+        lambda: env_with_choices("VLLM_V41_TAIL6", "0", ["0", "1"])() == "1",
+        description="A round's draft context keys and the draft rows' embedding in one launch each (vllm/models/deepseek_v41/tail6.py); needs VLLM_V41_DRAFT_CHAIN.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PROMPT_KEYS": env_var(
+        lambda: env_with_choices("VLLM_V41_PROMPT_KEYS", "0", ["0", "1"])() == "1",
+        description="The drafter's keys of a prompt's last rows from the matrix VLLM_V41_TAIL6 merges, by cuBLAS, and the FP8 projections given back (vllm/models/deepseek_v41/prompt_keys.py); needs VLLM_V41_TAIL6 and VLLM_V41_DRAFT_CONTEXT_ROWS.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ACCEPT_TEMP": env_var(
+        lambda: env_with_choices("VLLM_V41_ACCEPT_TEMP", "0", ["0", "1"])() == "1",
+        description="The check of a round's drafts reads the temperature from card memory, not from the host; needs VLLM_V41_ACCEPT_SHARD.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ONE_CHOICE": env_var(
+        lambda: env_with_choices("VLLM_V41_ONE_CHOICE", "0", ["0", "1"])() == "1",
+        description="A round that reports log-probabilities is checked from the four shards too; needs VLLM_V41_ACCEPT_SHARD.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_MAX_COUPLING": env_var(
+        lambda: env_with_choices("VLLM_V41_MAX_COUPLING", "0", ["0", "1"])() == "1",
+        description="Keep a sampled draft with chance sum min(p, q) instead of when two draws with one noise agree.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_BLOCK_CHECK": env_var(
+        lambda: float(os.getenv("VLLM_V41_BLOCK_CHECK", "0")),
+        description="Draft temperature of sampled rounds whose five drafts are judged together; needs VLLM_V41_MAX_COUPLING. 0: off.",
+        category="experimental",
+        declared_default="0.0",
+        effective_default="0.0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_LIVE_ROWS": env_var(
+        lambda: float(os.getenv("VLLM_V41_LIVE_ROWS", "0")),
+        description="Part of a round one verify row costs; drafts not worth it get no experts. 0: off.",
+        category="experimental",
+        declared_default="0.0",
+        effective_default="0.0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_NON_BOS_GUARD": env_var(
+        lambda: env_with_choices("VLLM_V41_NON_BOS_GUARD", "0", ["0", "1"])() == "1",
+        description="Close the begin-of-text token's experts to every other token. Changes answers.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_SETTLE6": env_var(
+        lambda: env_with_choices("VLLM_V41_SETTLE6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: one launch from the experts' routes to the next half of a layer.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ATTEND6": env_var(
+        lambda: env_with_choices("VLLM_V41_ATTEND6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: a layer's attention from rotated queries to rounded output in one launch.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_SLIM6": env_var(
+        lambda: env_with_choices("VLLM_V41_SLIM6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: the dense projections in a quarter of the program code, one program for three of them.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_SLIM_EXPERTS6": env_var(
+        lambda: env_with_choices("VLLM_V41_SLIM_EXPERTS6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: the routed experts' two multiplies and the shared expert's first in little program code.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_LEAN6": env_var(
+        lambda: env_with_choices("VLLM_V41_LEAN6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: wq_b, wo_a, wo_b and the shared expert's first multiply with a third less work a weight.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_DOWN6": env_var(
+        lambda: env_with_choices("VLLM_V41_DOWN6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: the shared expert's second multiply by one launch that reads its weights as the first to leave the second cache.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_DOWN_Q5": env_var(
+        lambda: env_with_choices("VLLM_V41_DOWN_Q5", "0", ["0", "1"])() == "1",
+        description="The shared expert's second matrix on the card as its file has it (Q5_K): six-row rounds multiply from the codes, other steps write the FP16 matrix out first.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_SLIM_ATTEND6": env_var(
+        lambda: env_with_choices("VLLM_V41_SLIM_ATTEND6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: VLLM_V41_ATTEND6's launch in half the program code.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_SLIM_SETTLE6": env_var(
+        lambda: env_with_choices("VLLM_V41_SLIM_SETTLE6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: both halves of a layer, after the attention and after the experts, in one launch of one small program.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ASK6": env_var(
+        lambda: env_with_choices("VLLM_V41_ASK6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: what a layer asks of the index, its queries and their weights, in one launch in place of seven.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_CHOOSE6": env_var(
+        lambda: env_with_choices("VLLM_V41_CHOOSE6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: the router's scores and each row's six experts in one launch in place of two.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TURN_ATTEND6": env_var(
+        lambda: env_with_choices("VLLM_V41_TURN_ATTEND6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: the attention turns its queries and makes the rows' own window keys, for which a launch ran before it.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TURN2": env_var(
+        lambda: env_with_choices("VLLM_V41_TURN2", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: each of the attention's two products in two sums, so that all of a block's warps multiply; other last bits. Needs VLLM_V41_TURN_ATTEND6.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_NEAR6": env_var(
+        lambda: env_with_choices("VLLM_V41_NEAR6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: the attention of a layer that picks no keys (layers 0 and 1), from what wq_b and wkv wrote, in one launch for seven.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_LATE6": env_var(
+        lambda: env_with_choices("VLLM_V41_LATE6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: a half's settle ends with the next half's input; its coefficients are made by a block of the launch behind it.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_UNIT6": env_var(
+        lambda: env_with_choices("VLLM_V41_UNIT6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: the router's launch has one block a card unit, each with a fifth of the rows, and a block of its own that chooses.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_KEYS6": env_var(
+        lambda: env_with_choices("VLLM_V41_KEYS6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: a source layer's compressed rows and index keys in two launches in place of eighteen; 10 MiB a two-token source on each card.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_SPLIT_QKV6": env_var(
+        lambda: env_with_choices("VLLM_V41_SPLIT_QKV6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: each of a stage's four cards computes a quarter of the query projection and sends it to the others, which norm it as it arrives.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PAIR6": env_var(
+        lambda: env_with_choices("VLLM_V41_PAIR6", "0", ["0", "1"])() == "1",
+        description="The split query projection of a six-row round with two warps of a block that only multiply and two that read and unpack for them; needs VLLM_V41_SPLIT_QKV6, the same bytes.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_DOWN_WIDE": env_var(
+        lambda: env_with_choices("VLLM_V41_DOWN_WIDE", "0", ["0", "1"])() == "1",
+        description="The shared expert's second multiply of a six-row round with 18 chains a sum in place of one; needs VLLM_V41_DOWN_Q5, moves the last bit.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_WIDE6": env_var(
+        lambda: env_with_choices("VLLM_V41_WIDE6", "0", ["0", "1"])() == "1",
+        description="The split query projection of a six-row round with eight chains a sum in place of four; needs VLLM_V41_SPLIT_QKV6, moves the last bit of a query.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ROUTE4": env_var(
+        lambda: env_with_choices("VLLM_V41_ROUTE4", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: each of a stage's four cards scores a quarter of the experts and sends the scores to the others; the same launch chooses each row's experts and writes their work plan.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_INDEX_BLOCKS": env_var(
+        lambda: env_with_choices("VLLM_V41_INDEX_BLOCKS", "0", ["0", "1"])() == "1",
+        description="The index layers after layer 20 search only the 2,048 blocks of eight places that layer 20 chose for the same token, as DeepSeek's own model does (vllm/models/deepseek_v41/index_blocks.py); needs VLLM_V41_INDEX_OWN6 and VLLM_V41_INDEX_PUSH.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_SEEK6": env_var(
+        lambda: env_with_choices("VLLM_V41_SEEK6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: INDEX_OWN6 scores the places with the keys as the rows of the multiply and the heads in registers, for heads and keys in shared memory.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_BEST6": env_var(
+        lambda: env_with_choices("VLLM_V41_BEST6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: INDEX_OWN6 takes each row's best 512 places by one count of scores and a map of the places, for digits, counts and a sort.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_INDEX_OWN6": env_var(
+        lambda: env_with_choices("VLLM_V41_INDEX_OWN6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: in the index search each of a stage's four cards adds the scores of a quarter of the places, chooses among them and sends the others only those that can be among the best 512.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_SLIM_ROUTE6": env_var(
+        lambda: env_with_choices("VLLM_V41_SLIM_ROUTE6", "0", ["0", "1"])() == "1",
+        description="Six-row rounds: the experts' router, scores and choice, in a quarter of the program code.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_DRAFT_TOKENS": env_var(
+        lambda: env_with_choices("VLLM_V41_DRAFT_TOKENS", "0", ["0", "1"])() == "1",
+        description="Take the V4.1 drafter's five picks in one launch.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_DRAFT_CONTEXT_ROWS": env_var(
+        lambda: env_with_choices("VLLM_V41_DRAFT_CONTEXT_ROWS", "0", ["0", "1"])() == "1",
+        description="Compute only the prompt rows the V4.1 drafter can read, split over TP4.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_DRAFT_WINDOW_FIRST": env_var(
+        lambda: env_with_choices("VLLM_V41_DRAFT_WINDOW_FIRST", "0", ["0", "1"])() == "1",
+        description="At a prompt's end compute the rows the first V4.1 drafts read, send the drafts, then the other rows.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_HOST_ROWS": env_var(
+        lambda: env_with_choices("VLLM_V41_HOST_ROWS", "0", ["0", "1"])() == "1",
+        description="Write a prompt chunk's packed V4.1 KV rows to host memory as whole rows.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_SKIP_SPLIT": env_var(
+        lambda: env_with_choices("VLLM_V41_SKIP_SPLIT", "0", ["0", "1"])() == "1",
+        description="Use the V4.1 row split and the prepared weights on prompt chunks a stage stops early on.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_SKIP_KEYS": env_var(
+        lambda: env_with_choices("VLLM_V41_SKIP_KEYS", "0", ["0", "1"])() == "1",
+        description="Let the last attention of a V4.1 prompt chunk a stage stops early on write its rows and keys only.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_ROUND_AS": env_var(
+        lambda: os.getenv("VLLM_V41_PP_ROUND_AS", ""),
+        description="First layers of the later stages of the layout whose answers this V4.1 server repeats.",
+        category="experimental",
+        declared_default="",
+        effective_default="",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_LOAD_AHEAD": env_var(
+        lambda: env_with_choices("VLLM_V41_LOAD_AHEAD", "0", ["0", "1"])() == "1",
+        description="Read and check the next layer's V4.1 expert files while a layer goes to the card, and permute them there in one go.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 native experts",),
+        user_visible=False,
+    ),
+    "VLLM_V41_EDGE_ROWS": env_var(
+        lambda: env_with_choices("VLLM_V41_EDGE_ROWS", "0", ["0", "1"])() == "1",
+        description="Split a V4.1 stage's first mix, its Engrams and its hand-off across TP4 on prompts.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_STEP_ROPE": env_var(
+        lambda: env_with_choices("VLLM_V41_STEP_ROPE", "0", ["0", "1"])() == "1",
+        description="Compute a V4.1 step's rotation angles once instead of in every layer.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_WINDOW_LANE": env_var(
+        lambda: env_with_choices("VLLM_V41_WINDOW_LANE", "0", ["0", "1"])() == "1",
+        description="The attention of V4.1's layers without picked keys (0 and 1) in a prompt step as one launch, from the unturned query to the rounded answer (vllm/models/deepseek_v41/window_lane.py).",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_JOINED_SWIGLU": env_var(
+        lambda: env_with_choices("VLLM_V41_JOINED_SWIGLU", "0", ["0", "1"])() == "1",
+        description="The shared expert's SwiGLU of a V4.1 prompt step on gate and up as their one multiply leaves them, without two copies.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 eager prompt",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ATTN_LANE": env_var(
+        lambda: int(env_with_choices("VLLM_V41_ATTN_LANE", "0", ["0", "1", "2", "4"])()),
+        description="A prompt step's packed attention in two launches a slice, one key a lane; the value: a slice's rows in 1,024.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_NORM_ONE": env_var(
+        lambda: env_with_choices("VLLM_V41_NORM_ONE", "0", ["0", "1"])() == "1",
+        description="A prompt step's norms, and its window's norm, turn and rounding, in one launch each.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ROWS_ONE": env_var(
+        lambda: env_with_choices("VLLM_V41_ROWS_ONE", "0", ["0", "1"])() == "1",
+        description="A prompt step's index query rounded and its compressed rows packed by a warp a row.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_NORM_ROWS": env_var(
+        lambda: env_with_choices("VLLM_V41_NORM_ROWS", "0", ["0", "1"])() == "1",
+        description="Normalize and round a prompt's V4.1 query and window rows before their TP4 gathers.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_OWN_INPUTS": env_var(
+        lambda: env_with_choices("VLLM_V41_OWN_INPUTS", "0", ["0", "1"])() == "1",
+        description="Leave out the TP4 gather of a prompt's V4.1 attention inputs in layers that read only their own rows.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_FFN_SUM": env_var(
+        lambda: env_with_choices("VLLM_V41_FFN_SUM", "0", ["0", "1"])() == "1",
+        description="Round and add a prompt's V4.1 routed and shared expert outputs in the routed sum.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_FOLD": env_var(
+        lambda: env_with_choices("VLLM_V41_HC_FOLD", "0", ["0", "1"])() == "1",
+        description="Fold the coefficient sums of eight V4.1 prompt rows together.",
         category="experimental",
         declared_default="False",
         effective_default="False",
@@ -1948,12 +3475,92 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("DeepSeek V4.1 V100 kernels",),
         user_visible=False,
     ),
+    "VLLM_V41_INDEX_PUSH": env_var(
+        env_with_choices("VLLM_V41_INDEX_PUSH", "0", ["0", "1", "check"]),
+        description="Send prompt index scores to the TP4 card that selects from them.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_INDEX_TWO": env_var(
+        lambda: env_with_choices("VLLM_V41_INDEX_TWO", "0", ["0", "1"])() == "1",
+        description="Prompt index scores by sixteen rows a read of the keys, in whole tiles from 32,769 keys on.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_INDEX_PLACE": env_var(
+        env_with_choices("VLLM_V41_INDEX_PLACE", "0", ["0", "1", "check"]),
+        description="A prompt step's index search dealt by place: the four cards exchange their questions, each scores a quarter of the keys with all 32 heads and writes the finished scores to the card that picks (vllm/model_executor/kernels/v41_index_place.py); needs VLLM_V41_INDEX_LONG and VLLM_V41_INDEX_PACKED. check: today's sum of every block beside it.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_INDEX_PACKED": env_var(
+        lambda: env_with_choices("VLLM_V41_INDEX_PACKED", "0", ["0", "1"])() == "1",
+        description="Prompt index scores from the packed keys, without an FP16 copy of them.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_INDEX_LONG": env_var(
+        env_with_choices("VLLM_V41_INDEX_LONG", "0", ["0", "1", "check"]),
+        description="VLLM_V41_INDEX_PUSH past 131,072 keys, where NCCL adds.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
     "VLLM_V41_HC_ROWS": env_var(
         lambda: env_with_choices("VLLM_V41_HC_ROWS", "0", ["0", "1"])() == "1",
         description="Split wide prompt mHC transitions across TP4.",
         category="experimental",
         declared_default="False",
         effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ROWS_EXCHANGE": env_var(
+        env_with_choices("VLLM_V41_ROWS_EXCHANGE", "0", ["0", "1", "check"]),
+        description="Bring each TP4 card only its rows of a prompt chunk's sums.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_WIRES": env_var(
+        env_with_choices("VLLM_V41_WIRES", "0", ["0", "1", "check"]),
+        description="Bring a prompt chunk's quarters by copy engine while the cores do own-row work, in place of the ROWS_EXCHANGE kernel; check also compares every call with NCCL's.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_BOARD": env_var(
+        env_with_choices("VLLM_V41_BOARD", "0", ["0", "1", "check"]),
+        description="The four cards of a board gather, trade and add by one kernel of our own; no NCCL communicator is made (about 500 MiB a card). check makes it too and compares every call outside a graph.",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
         automatic_conditions=(),
         acceleration_paths=("DeepSeek V4.1 V100 kernels",),
         user_visible=False,
@@ -2051,6 +3658,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_V41_PREP_SIDE6": env_var(
         lambda: env_with_choices("VLLM_V41_PREP_SIDE6", "0", ["0", "1"])() == "1",
         description="Overlap six-row query preparation with the indexer.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_HIGH_BESIDE": env_var(
+        lambda: env_with_choices("VLLM_V41_HIGH_BESIDE", "0", ["0", "1"])() == "1",
+        description="PREP_SIDE6 also in a layer that searches the index and stores no rows of its own: wq_b runs beside the search. Needs VLLM_V41_PREP_SIDE6, VLLM_V41_ASK6 and VLLM_V41_SEEK6.",
         category="experimental",
         declared_default="False",
         effective_default="False",
@@ -2208,6 +3825,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("DeepSeek V4.1 V100 expert projections",),
         user_visible=False,
     ),
+    "VLLM_V41_EXL3_NATIVE": env_var(
+        lambda: os.getenv("VLLM_V41_EXL3_NATIVE", ""),
+        description="Index of the experts taken from their native MXFP4 records, beside the EXL3 banks.",
+        category="experimental",
+        declared_default="",
+        effective_default="",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 expert projections",),
+        user_visible=False,
+    ),
+    "VLLM_V41_EXL3_NATIVE_SIDE": env_var(
+        lambda: env_with_choices("VLLM_V41_EXL3_NATIVE_SIDE", "0", ["0", "1"])() == "1",
+        description="In a decode round run a layer's native experts beside its EXL3 ones, on a second stream.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 V100 expert projections",),
+        user_visible=False,
+    ),
     "VLLM_V41_EXPERT_DECODE": env_var(
         lambda: env_with_choices("VLLM_V41_EXPERT_DECODE", "0", ["0", "1"])() == "1",
         description="Use the narrow projection kernel on packed576 decode batches of at least six rows.",
@@ -2229,6 +3866,110 @@ environment_variables: dict[str, Callable[[], Any]] = {
         effective_default="False",
         automatic_conditions=(),
         acceleration_paths=("DeepSeek V4.1 first token of a long chat",),
+        user_visible=False,
+    ),
+    "VLLM_V41_TOKEN_I32": env_var(
+        lambda: env_with_choices("VLLM_V41_TOKEN_I32", "0", ["0", "1"])() == "1",
+        description=(
+            "Carry a prompt's token ids as one int32 array from the API server "
+            "to the workers and reuse a returning chat's block hashes "
+            "(vllm/v1/token_i32.py)."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 host path of long prompts",),
+        user_visible=False,
+    ),
+    "VLLM_V41_FRONT_LEAN": env_var(
+        lambda: env_with_choices("VLLM_V41_FRONT_LEAN", "0", ["0", "1"])() == "1",
+        description=(
+            "Render a DeepSeek-V4.1-Flash-1214 chat with one copy of its text "
+            "and find its cached tokens without searching the whole text of "
+            "every other cached chat (encoding_1214_lean.py, "
+            "prefix_token_cache.py). Same text, same token ids."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 host path of long prompts",),
+        user_visible=False,
+    ),
+    "VLLM_V41_KEPT_CHAT": env_var(
+        lambda: env_with_choices("VLLM_V41_KEPT_CHAT", "0", ["0", "1"])() == "1",
+        description=(
+            "Keep what the web server made of each message of the last chats, "
+            "so that a chat's next request on /v1/messages reads, checks, "
+            "converts, parses and renders its new messages only "
+            "(entrypoints/kept_chat.py, encoding_1214_kept.py). The engine "
+            "gets the same request. Needs VLLM_V41_FRONT_LEAN and "
+            "VLLM_V41_ENCODING_1214."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 host path of long prompts",),
+        user_visible=False,
+    ),
+    "VLLM_V41_FORMS": env_var(
+        lambda: env_with_choices("VLLM_V41_FORMS", "0", ["0", "1"])() == "1",
+        description=(
+            "Every form of a Triton program that a request ever asked for, and "
+            "their combinations, are compiled when a worker starts, not in the "
+            "middle of the turn that needs them first "
+            "(triton_utils/v41_forms.py). The same programs."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 first use of a program form",),
+        user_visible=False,
+    ),
+    "VLLM_V41_IDS_ONCE": env_var(
+        lambda: env_with_choices("VLLM_V41_IDS_ONCE", "0", ["0", "1"])() == "1",
+        description=(
+            "On top of VLLM_V41_TOKEN_I32: the token cache keeps the list it "
+            "handed out, and the engine core reads a request's prompt and "
+            "answer from their int32 row, so a turn no longer builds five "
+            "lists of its whole chat (v1/token_i32.py). The same ids."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 host path of long prompts",),
+        user_visible=False,
+    ),
+    "VLLM_V41_BLOCKS_I32": env_var(
+        lambda: env_with_choices("VLLM_V41_BLOCKS_I32", "0", ["0", "1"])() == "1",
+        description=(
+            "A new request's cache block numbers go to the workers as int32 "
+            "arrays, not as lists of numbers: one for every 16 tokens of a "
+            "chat, nearly all of them the null block. The same numbers."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 host path of long prompts",),
+        user_visible=False,
+    ),
+    "VLLM_V41_ENCODE_THREADS": env_var(
+        lambda: int(os.getenv("VLLM_V41_ENCODE_THREADS", "0")),
+        description=(
+            "Encode the long texts of a DeepSeek-V4.1-Flash-1214 chat in "
+            "pieces cut where a line starts with a letter, by this many "
+            "threads (encode_pieces.py); 0 is off. Same token ids."
+        ),
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 host path of long prompts",),
         user_visible=False,
     ),
     "VLLM_V41_ENCODING_1214": env_var(
@@ -21767,6 +23508,7 @@ def compile_factors(kernel_config=None, *, vllm_config=None) -> dict[str, object
         "VLLM_V41_PACKED_KV",
         "VLLM_V41_PLAN_STATS",
         "VLLM_V41_PP_BOUNDARY_SIM",
+        "VLLM_V41_PP_ROUND_AS",
         "VLLM_V41_PP_KEEP_BATCH",
         "VLLM_V41_PRED_STATS",
         "VLLM_V41_PREFETCH",
@@ -21808,12 +23550,73 @@ def compile_factors(kernel_config=None, *, vllm_config=None) -> dict[str, object
         "VLLM_V41_WINDOW_RING",
         "VLLM_V41_WOA_VIEWS",
         # PP scheduling and transport run outside the compiled model.
+        "VLLM_V41_FOUR_ALIKE",
+        "VLLM_V41_ROUND_CLOCK",
         "VLLM_V41_PP_CONTROL_AHEAD",
         "VLLM_V41_PP_HOSTGAP_TIMING",
         "VLLM_V41_PP_ALIGN_BURSTS",
+        "VLLM_V41_ALIGN_MANY",
+        "VLLM_V41_READ_FEWEST",
         "VLLM_V41_PP_GATHER6",
+        "VLLM_V41_PP_HOP6",
+        "VLLM_V41_PP_HOP_STREAM_WAIT",
+        "VLLM_V41_ONE_SPLIT",
+        "VLLM_V41_PP_RUN_AHEAD",
+        "VLLM_V41_TC_BEHIND",
+        "VLLM_V41_WORKER_CORE",
+        "VLLM_V41_SAME_BUFFER",
+        "VLLM_V41_ENGRAM_ASK_BESIDE",
+        "VLLM_V41_INPUTS_AHEAD",
+        "VLLM_V41_SHADOW",
+        "VLLM_V41_COPY_GUESSES",
+        "VLLM_V41_HC_QUARTER",
+        "VLLM_V41_QUARTER_FROM",
+        "VLLM_V41_PP_BULK",
+        "VLLM_V41_RINGS_BESIDE",
+        "VLLM_V41_PP_EARLY",
+        "VLLM_V41_PP_EARLY6",
+        "VLLM_V41_ROUND_AHEAD",
+        "VLLM_V41_KEPT_FIRST",
+        "VLLM_V41_LET_GO",
+        "VLLM_V41_LOAD_GROW",
+        "VLLM_V41_READ_HALF",
+        "VLLM_V41_SLOT_GRAPHS_SHARE",
+        "VLLM_V41_UNPACK16",
+        "VLLM_V41_CALL_ROOMS",
+        "VLLM_V41_FEW_ROWS",
+        "VLLM_V41_QKV_BLAS",
+        "VLLM_V41_TAP_ROWS",
+        "VLLM_V41_DRAFT_FEW_ROWS",
+        "VLLM_V41_DRAFT_ONE_FORM",
+        "VLLM_V41_DRAFT_SLIM5",
+        "VLLM_V41_INDEX_ONE_BLOCK",
+        "VLLM_V41_ATTEND_IN_PLACE",
+        "VLLM_V41_START_ROWS",
+        "VLLM_V41_RESTING_CHAT",
+        "VLLM_V41_PP_IN_PLACE",
+        "VLLM_V41_PP_OWN_QUARTER",
+        "VLLM_V41_PP_LET_GO",
+        "VLLM_V41_READ_SLICES",
+        "VLLM_V41_READ_SLICES_CALM",
+        "VLLM_V41_COMPANY_FILE",
+        "VLLM_V41_TWICE",
+        "VLLM_V41_TWICE_HOW",
+        "VLLM_V41_TWICE_SAID",
+        "VLLM_V41_TWICE_READS",
+        "VLLM_V41_TWICE6",
+        "VLLM_V41_TWICE_MIX",
+        "VLLM_V41_PP_SIX_BULK",
+        "VLLM_V41_PP_NO_NCCL",
+        "VLLM_V41_THREAD_STACK",
+        "VLLM_V41_BLOCKS_I32",
         # These switches affect the API server's tokenizer and detokenizer only.
         "VLLM_V41_DETOK_TAIL",
+        "VLLM_V41_TOKEN_I32",
+        "VLLM_V41_FORMS",
+        "VLLM_V41_IDS_ONCE",
+        "VLLM_V41_FRONT_LEAN",
+        "VLLM_V41_KEPT_CHAT",
+        "VLLM_V41_ENCODE_THREADS",
         "VLLM_V41_ENCODING_1214",
         "MAX_JOBS",
         "VLLM_RPC_BASE_PATH",

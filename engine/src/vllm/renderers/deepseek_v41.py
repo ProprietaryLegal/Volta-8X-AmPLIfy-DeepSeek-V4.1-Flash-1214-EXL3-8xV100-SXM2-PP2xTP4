@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Reuse chat transport while dispatching to the independent V4.1 encoding."""
 
+from vllm.entrypoints import kept_chat
 from vllm.tokenizers import deepseek_v41 as _tok
 from vllm.tokenizers.deepseek_v41 import _text_only
 
@@ -16,9 +17,13 @@ def _check_1214(prompt):
 
 
 class DeepseekV41Renderer(DeepseekV4Renderer):
-    @staticmethod
-    def _validate_messages(messages):
+    _kept = kept_chat.KEPT if kept_chat.ON else None
+
+    @classmethod
+    def _validate_messages(cls, messages):
         for message in messages:
+            if cls._kept is not None and cls._kept.made(message) is not None:
+                continue  # it has passed here and was parsed
             _text_only(message.get("content"))
             _text_only(message.get("content_blocks"))
 

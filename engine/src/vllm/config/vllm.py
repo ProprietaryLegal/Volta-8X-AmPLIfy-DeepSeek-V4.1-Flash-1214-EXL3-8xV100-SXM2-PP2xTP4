@@ -688,6 +688,10 @@ class VllmConfig:
         if speculative_config.use_dflash_family():
             # DFlash has one anchor query plus the checkpoint-owned draft state.
             return speculative_config.num_speculative_state_tokens() + 1
+        if speculative_config.use_dspark() and (envs.VLLM_V41_ROUND_AHEAD or envs.VLLM_V41_SHADOW):
+            # A round of n + 1 rows behind a step at c starts at c + n + 1 at most and
+            # runs before its own step, so all its rows lie in the blocks held at c.
+            return self.num_speculative_tokens + 1
         if speculative_config.use_eagle() or speculative_config.uses_draft_model():
             return self.num_speculative_tokens
         return 0
