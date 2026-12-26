@@ -35,6 +35,8 @@ compiler, the Python packages and the model (352 GB, from
 [that of our twelve-card build](https://huggingface.co/ProprietaryLegal/Volta-12X-AmPLIfy-DeepSeek-V4.1-Flash-1214-NVFP4-12xV100-SXM2-PP3xTP4)).
 They build the engine and 79 kernel libraries. Each step alone, the settings and what to do when something fails: [RUNNING.md](RUNNING.md).
 
+If a kernel fails to build, gives wrong answers or runs slowly, see [LLM-README.md](LLM-README.md).
+
 On 2026-12-26 we took these steps on our own eight cards, script by script: a clone of this repository, built with these scripts, then started with no card program made before and
 the model files not in memory. It answered after 8 minutes 20 seconds, and the smoke test passed. The model files were on that machine already and were
 compared with their checksums; downloading them was not part of the test.
